@@ -238,7 +238,15 @@ export async function installLoader(
       }
       if (!lastErr) break
     }
-    if (lastErr) throw new Error(`${LOADER_LABEL[loader]} 安装器下载失败（可能是镜像返回了损坏文件，请重试）：${String(lastErr)}`)
+    if (lastErr) {
+      const why = String(lastErr).replace(/^Error:\s*/, '')
+      const net = /fetch failed|ECONN|ETIMEDOUT|aborted|timeout/i.test(why)
+      throw new Error(
+        net
+          ? `${LOADER_LABEL[loader]} 安装器下载失败：镜像与官方源都连不上（${why}）。可在「设置 → 下载源」切换后重试`
+          : `${LOADER_LABEL[loader]} 安装器下载失败（可能是镜像返回了损坏文件，请重试）：${why}`
+      )
+    }
   }
 
   // 老 Forge（1.8.x）安装器只有 GUI，没有 --installClient：直接按 install_profile 落盘

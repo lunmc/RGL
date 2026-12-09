@@ -5,7 +5,7 @@ Rastar Group Launcher 是一个**手柄优先**的 Minecraft 启动器：不接�
 - 技术栈：Electron 33 + React 18 + TypeScript + Vite（electron-vite）
 - 平台：Windows（便携 exe）/ macOS / Linux
 - 许可证：MIT
-- 当前版本：**0.1.8**
+- 当前版本：**0.1.9**
 
 ## 下载
 

@@ -46,15 +46,32 @@ export function isMirrorBadStatus(status: number): boolean {
   return status === 403 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504
 }
 
-/** 根据设置把官方地址替换为镜像地址 */
-export function mirrorUrl(url: string): string {
-  if (store.settings.downloadSource !== 'bmclapi') return url
-  if (mirrorCooling()) return url
+/** 纯映射：把官方地址换成镜像地址（不看设置、不看冷却） */
+function mirrorOf(url: string): string | null {
   if (/^https?:\/\/maven\.neoforged\.net\//.test(url)) return mirrorNeoForged(url)
   for (const [re, base] of MIRROR_HOSTS) {
     if (re.test(url)) return url.replace(re, base)
   }
-  return url
+  return null
+}
+
+/** 根据设置把官方地址替换为镜像地址 */
+export function mirrorUrl(url: string): string {
+  if (store.settings.downloadSource !== 'bmclapi') return url
+  if (mirrorCooling()) return url
+  return mirrorOf(url) ?? url
+}
+
+/**
+ * 一条地址的候选源（镜像 + 官方）。
+ * 冷却期只是把官方源排到前面，绝不把镜像从候选里删掉——maven.minecraftforge.net、
+ * maven.neoforged.net 在国内经常整段连不上，只剩官方源等于必然失败（安装器下载失败就是这么来的）。
+ */
+export function sourceCandidates(url: string): string[] {
+  if (store.settings.downloadSource !== 'bmclapi') return [url]
+  const mirrored = mirrorOf(url)
+  if (!mirrored || mirrored === url) return [url]
+  return mirrorCooling() ? [url, mirrored] : [mirrored, url]
 }
 
 export const API = {
@@ -70,10 +87,8 @@ export const API = {
 
 export async function fetchJson<T>(url: string, init?: RequestInit & { retries?: number }): Promise<T> {
   const retries = init?.retries ?? 2
-  const target = mirrorUrl(url)
-  // 镜像抽风时换回官方源：bmclapi 偶发连不上（日志里是一串 fetch failed），
-  // 而 launchermeta/piston-meta 通常还通，不能一条路走死
-  const sources = target === url ? [target] : [target, url]
+  // 镜像 + 官方都留作候选：镜像抽风时换官方，官方连不上时还能回到镜像
+  const sources = sourceCandidates(url)
   let lastErr: unknown
   for (const src of sources) {
     for (let i = 0; i <= retries; i++) {
@@ -106,8 +121,7 @@ export async function fetchJson<T>(url: string, init?: RequestInit & { retries?:
 }
 
 export async function fetchText(url: string, init?: RequestInit): Promise<string> {
-  const target = mirrorUrl(url)
-  const sources = target === url ? [target] : [target, url]
+  const sources = sourceCandidates(url)
   let lastErr: unknown
   for (const src of sources) {
     try {

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import AdmZip from 'adm-zip'
-import { isMirrorBadStatus, mirrorUrl, penalizeMirror } from './http'
+import { isMirrorBadStatus, mirrorUrl, penalizeMirror, sourceCandidates } from './http'
 import { log } from '../log'
 import { RGL_UA } from './ua'
 
@@ -131,10 +131,7 @@ export class Downloader {
   private async fetchOne(item: DownloadItem): Promise<void> {
     await fsp.mkdir(path.dirname(item.dest), { recursive: true })
     // 镜像失败时回退官方源（item.url 本身可能已经是镜像地址，所以两种顺序都试）
-    const candidates = (): string[] => {
-      const mirrored = mirrorUrl(item.url)
-      return [...new Set(mirrored === item.url ? [item.url] : [mirrored, item.url])]
-    }
+    const candidates = (): string[] => sourceCandidates(item.url)
     const urls = candidates()
     let lastErr: unknown
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -404,14 +401,7 @@ export async function downloadFile(
   await fsp.mkdir(path.dirname(dest), { recursive: true })
   const inputUrls = Array.isArray(url) ? url : [url]
   // 每次重试都重新算候选：镜像被熔断后会自动切回官方源
-  const targets = (): string[] => [
-    ...new Set(
-      inputUrls.flatMap((item) => {
-        const mirrored = mirrorUrl(item)
-        return mirrored === item ? [item] : [mirrored, item]
-      })
-    )
-  ]
+  const targets = (): string[] => [...new Set(inputUrls.flatMap((item) => sourceCandidates(item)))]
   const urls = targets()
   if (!urls.length) throw new Error('下载地址为空')
   const tmp = `${dest}.part`

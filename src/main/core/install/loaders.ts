@@ -331,10 +331,12 @@ export async function prefetchInstallerLibraries(
     const rel = artifact?.path ?? libraryPath(name)
     const dest = path.join(root, rel)
     if (items.has(dest)) continue
-    const url =
-      artifact?.url ??
-      (typeof lib === 'string' ? `https://maven.minecraftforge.net/${rel}` : undefined) ??
-      `${(lib.url ?? 'https://maven.minecraftforge.net/').replace(/\/?$/, '/')}${rel}`
+    // 新版 Forge 的 install_profile 里很多库是 `url: ""` + `downloads.artifact.url: ""`，
+    // 直接拼会得到空地址（fetch 报 "Failed to parse URL from"），这里一律回落到官方 maven
+    const defaultMaven = 'https://maven.minecraftforge.net/'
+    const fromArtifact = String(artifact?.url ?? '').trim()
+    const base = String((typeof lib === 'string' ? '' : lib.url) ?? '').trim() || defaultMaven
+    const url = fromArtifact || `${base.replace(/\/?$/, '/')}${rel}`
     items.set(dest, { url, dest, sha1: artifact?.sha1, size: artifact?.size })
   }
 
@@ -348,7 +350,10 @@ export async function prefetchInstallerLibraries(
       onProgress?.(p.done, p.total, p.current)
     }
   })
-  await dl.run(list)
+  // 预取是加速手段，个别库失败不该让整批回退（安装器自己还能补下）
+  await dl.run(list).catch((e) => {
+    log.warn('预取依赖库中断，剩余交给安装器', String(e))
+  })
   return { total: list.length, downloaded }
 }
 

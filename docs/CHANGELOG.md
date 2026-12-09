@@ -1,6 +1,16 @@
 # 变更日志
 
-RGL 从第一轮到第三十六轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
+RGL 从第一轮到第三十七轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
+
+---
+
+## 第三十七轮：修复安装/导入卡在「下载加载器」
+
+1. **现象**：所有安装和整合包导入都在「下载 XXX 安装器」一步失败，错误是 `TypeError: fetch failed`。
+2. **根因**：`mirrorUrl()` 在镜像被判定限流（冷却 600s）后直接返回官方地址，`sourceCandidates` 的候选列表就只剩官方源。`maven.minecraftforge.net`、`maven.neoforged.net` 在国内经常整段连不上，于是必然失败。日志里能直接看到：所有重试都打在 `https://maven.minecraftforge.net/...installer.jar`，一个镜像地址都没有。
+3. **修复**：新增 `sourceCandidates()`（`http.ts`），任何地址都同时保留镜像与官方两个候选；冷却期只把官方排前面，绝不丢弃镜像。`fetchJson` / `fetchText` / 批量下载器 / 单文件下载全部改用它。
+4. **附带修复**：新版 Forge 安装器清单里不少库是 `url: ""` + `downloads.artifact.url: ""`，直接拼接会得到空地址（`Failed to parse URL from`），现在统一回落到官方 maven；`prefetchInstallerLibraries` 单条失败不再中断整批。
+5. **实测**（隔离目录、真实安装 26.2 + Forge 65.1.7）：安装器 7.5MB / 8 段下载完成 → 预取 55/55 依赖库 → 安装器执行 → 摊平为 `26.2-forge-65.1.7` 完整实例。过程中镜像确实触发过「限流/错误，600s 内改为直连官方源」，但安装器与依赖仍然全部下成，证明候选列表不再被冷却掐断。
 
 ---
 
