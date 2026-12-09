@@ -167,7 +167,7 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
     current,
     latest,
     tag,
-    hasUpdate: compareVersion(latest, current) !== 0,
+    hasUpdate: compareVersion(latest, current) > 0,
     title: rel.name?.trim() || `RGL ${latest}`,
     notes: (rel.body ?? '').trim(),
     pageUrl: rel.html_url || RELEASES_PAGE,
@@ -255,6 +255,8 @@ function launchReplacer(src: string, target: string): void {
     `set "SRC=${src}"`,
     `set "TGT=${target}"`,
     `set "LOG=${logFile}"`,
+    `set "DIR="`,
+    `for %%I in ("%TGT%") do set "DIR=%%~dpI"`,
     `echo [%date% %time%] waiting for launcher exit >> "%LOG%"`,
     'set /a N=0',
     ':retry',
@@ -266,6 +268,10 @@ function launchReplacer(src: string, target: string): void {
     'goto retry',
     ':replaced',
     'echo [%date% %time%] replaced >> "%LOG%"',
+    'rem 清理同目录下带版本号的旧启动器；用户改过名的文件不匹配，名字会保留',
+    'for %%F in ("%DIR%RGL-*-x64.exe" "%DIR%RGL-*-arm64.exe" "%DIR%RGL-*-ia32.exe") do (',
+    '  if /I not "%%~fF"=="%TGT%" del /f /q "%%~fF" >nul 2>&1',
+    ')',
     'goto launch',
     ':failed',
     'echo [%date% %time%] replace-failed after %N% tries >> "%LOG%"',
@@ -278,6 +284,32 @@ function launchReplacer(src: string, target: string): void {
   fs.writeFileSync(script, body, 'utf8')
   log.info(`启动替换脚本：${script} → ${q(target)}`)
   spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+
+/**
+ * 启动时清理同目录里带版本号的旧启动器（例如 RGL-0.1.2-x64.exe）。
+ * 只匹配「RGL-数字.数字.数字…-架构.exe」，用户改过名或手动备份的文件不受影响。
+ */
+export function cleanupOldLaunchers(): void {
+  if (!app.isPackaged || process.platform !== 'win32') return
+  const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+  const dir = path.dirname(target)
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!/^RGL-\d+\.\d+\.\d+.*\.exe$/i.test(name)) continue
+    if (path.join(dir, name).toLowerCase() === target.toLowerCase()) continue
+    try {
+      fs.rmSync(path.join(dir, name), { force: true })
+      log.info(`清理旧启动器文件：${name}`)
+    } catch {
+      /* 被占用就下次启动再清 */
+    }
+  }
 }
 
 /**

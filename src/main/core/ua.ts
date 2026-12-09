@@ -8,9 +8,9 @@ import { app } from 'electron'
  */
 function version(): string {
   try {
-    return app.getVersion() || '0.1.2'
+    return app.getVersion() || '0.1.3'
   } catch {
-    return '0.1.2'
+    return '0.1.3'
   }
 }
 

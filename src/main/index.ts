@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import dns from 'node:dns'
 import { registerIpc } from './ipc'
+import { cleanupOldLaunchers } from './core/update'
 import { installLoader, installVanilla } from './core/install'
 import { log } from './log'
 import { store } from './store'
@@ -596,6 +597,8 @@ const cliMode =
   process.argv.includes('--launch-test')
 
 app.whenReady().then(async () => {
+  // 更新上来以后，把同目录里带版本号的旧启动器清掉
+  cleanupOldLaunchers()
   // 默认游戏目录改成启动器同级 .minecraft；旧默认路径的配置顺手搬一次
   const migrated = migrateGameDirIfNeeded(store.settings.gameDir)
   if (migrated.changed) {

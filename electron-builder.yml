@@ -14,7 +14,7 @@ win:
   target:
     - nsis
     - portable
-  artifactName: RGL-${version}-${arch}.${ext}
+  artifactName: RGL-${arch}.${ext}
   # 未签名构建：签名需要证书，图标/版本信息由 scripts/after-pack.cjs 用 rcedit 写入
   # （rcedit 不需要管理员权限，绕开 winCodeSign 的符号链接解压问题）
   signAndEditExecutable: false
