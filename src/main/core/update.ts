@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { app, shell } from 'electron'
 import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
@@ -241,50 +241,66 @@ async function downloadUpdate(info: UpdateInfo, onProgress: (p: UpdateProgress) 
 }
 
 /**
- * 用 PowerShell 脚本等主进程退出后把新 exe 覆盖到当前路径，再启动它。
- * 批处理会按本地代码页读文件，中文文件名会变乱码；PowerShell 走 Unicode，更稳。
+ * 等主进程退出后把新 exe 覆盖到当前路径，再启动它。
+ * 用批处理是因为它在这个环境里能以 detached 方式活过父进程退出（powershell.exe 不行）；
+ * 脚本按 GBK 写盘，这样中文文件名不会因代码页变成乱码。
  */
 function launchReplacer(src: string, target: string): void {
   const dir = updateDir()
-  const script = path.join(dir, 'apply-update.ps1')
+  const script = path.join(dir, 'apply-update.cmd')
   const logFile = path.join(dir, 'apply-update.log')
-  const ps = (s: string): string => `'${s.replace(/'/g, "''")}'`
   const body = [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    `$src = ${ps(src)}`,
-    `$tgt = ${ps(target)}`,
-    `$log = ${ps(logFile)}`,
-    "Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] waiting for launcher exit')",
-    '$ok = $false',
-    'for ($i = 0; $i -lt 120; $i++) {',
-    '  try {',
-    '    Copy-Item -LiteralPath $src -Destination $tgt -Force -ErrorAction Stop',
-    '    $ok = $true',
-    '    break',
-    '  } catch { Start-Sleep -Milliseconds 750 }',
-    '}',
-    'if ($ok) {',
-    "  Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] replaced')",
-    '  $dir = Split-Path -LiteralPath $tgt -Parent',
-    '  $self = [IO.Path]::GetFullPath($tgt)',
-    "  Get-ChildItem -LiteralPath $dir -Filter 'RGL-*.exe' -File |",
-    "    Where-Object { $_.Name -match '^RGL-\\d+\\.\\d+\\.\\d+.*\\.exe$' -and $_.FullName -ne $self } |",
-    '    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }',
-    '} else {',
-    "  Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] replace-failed')",
-    '}',
-    'Start-Process -FilePath $tgt',
-    'Start-Sleep -Seconds 2',
-    'Remove-Item -LiteralPath $src -Force',
-    'Remove-Item -LiteralPath $PSCommandPath -Force'
+    '@echo off',
+    'setlocal',
+    `set "SRC=${src}"`,
+    `set "TGT=${target}"`,
+    `set "LOG=${logFile}"`,
+    'set "DIR="',
+    'for %%I in ("%TGT%") do set "DIR=%%~dpI"',
+    'echo [%time%] waiting for launcher exit>>"%LOG%"',
+    'set /a N=0',
+    ':retry',
+    'copy /y "%SRC%" "%TGT%" >nul 2>&1',
+    'if not errorlevel 1 goto replaced',
+    'set /a N+=1',
+    'if %N% GEQ 90 goto failed',
+    'ping -n 2 127.0.0.1 >nul',
+    'goto retry',
+    ':replaced',
+    'echo [%time%] replaced>>"%LOG%"',
+    'rem 清掉同目录里带版本号的旧启动器；用户改过名的文件不匹配，名字会保留',
+    'for %%F in ("%DIR%RGL-*.exe") do (',
+    '  if /I not "%%~fF"=="%TGT%" del /f /q "%%~fF" >nul 2>&1',
+    ')',
+    'goto launch',
+    ':failed',
+    'echo [%time%] replace-failed after %N% tries>>"%LOG%"',
+    ':launch',
+    'start "" "%TGT%"',
+    'ping -n 2 127.0.0.1 >nul',
+    'del "%SRC%" >nul 2>&1',
+    '(goto) 2>nul & del "%~f0"'
   ].join('\r\n')
-  fs.writeFileSync(script, body, 'utf8')
+  writeGbk(script, body)
   log.info(`启动替换脚本：${script} → ${target}`)
-  spawn(
-    'powershell.exe',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script],
-    { detached: true, stdio: 'ignore', windowsHide: true }
-  ).unref()
+  spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+
+/** 用系统的 GBK(936) 代码页写批处理：cmd 按本地代码页解析，中文路径才不会乱码 */
+function writeGbk(file: string, text: string): void {
+  const tmp = `${file}.tmp`
+  fs.writeFileSync(tmp, text, 'utf8')
+  const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+  const cmd = [
+    `$t = [IO.File]::ReadAllText('${tmp.replace(/'/g, "''")}', [Text.Encoding]::UTF8)`,
+    `[IO.File]::WriteAllText('${file.replace(/'/g, "''")}', $t, [Text.Encoding]::GetEncoding(936))`
+  ].join('; ')
+  const r = spawnSync(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true })
+  fs.rmSync(tmp, { force: true })
+  if (r.status !== 0) {
+    // 转码失败就退回 UTF-8 + 代码页 65001
+    fs.writeFileSync(file, `chcp 65001 >nul\r\n${text}`, 'utf8')
+  }
 }
 
 /**
@@ -302,7 +318,9 @@ export function cleanupOldLaunchers(): void {
     return
   }
   for (const name of names) {
-    if (!/^RGL-\d+\.\d+\.\d+.*\.exe$/i.test(name)) continue
+    const isVersionedOld = /^RGL-\d+\.\d+\.\d+.*\.exe$/i.test(name)
+    const isRenamedAway = /\.rgl-old$/i.test(name)
+    if (!isVersionedOld && !isRenamedAway) continue
     if (path.join(dir, name).toLowerCase() === target.toLowerCase()) continue
     try {
       fs.rmSync(path.join(dir, name), { force: true })
