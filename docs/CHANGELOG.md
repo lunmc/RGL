@@ -1,6 +1,17 @@
 # 变更日志
 
-RGL 从第一轮到第三十七轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
+RGL 从第一轮到第三十八轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
+
+---
+
+## 第三十八轮：修复「执行安装器」失败（A problem installing was detected）
+
+1. **现象**：安装/导入整合包时，安装器下载完成、依赖也预取成功，但安装器执行 1~2 秒就退出，输出只有 `A problem installing was detected, install cannot continue`。
+2. **排查**：同目录、同 Java、同网络，用**原版** Forge 安装器跑 1.19.2-43.4.6 → 54 秒安装成功；换回启动器改写过的安装器 → 1.4 秒必失败。差异只在「安装器文件被改过」。
+3. **根因**：`prepareForgeInstaller` 为了复用本地 Mozang 映射文件，会重写安装器里的 `install_profile.json`，给 `DOWNLOAD_MOJMAPS` 追加 `--skipIfExists`。1.19.x 的 installertools 不接受这个参数，processor 直接抛错。中间还发现用 AdmZip 原地 `updateFile/writeZip` 重写的安装器同样不可用（Java 读 `data/` 条目出错），所以这条路彻底放弃。
+4. **修复**：不再修改安装器文件，`prepareForgeInstaller` 变成直通；映射交给安装器自行下载（runInstaller 本来就强制 IPv4、关 keep-alive、网络失败自动重试）。依赖库仍由 `prefetchInstallerLibraries` 并发预取。
+5. **兜底**：安装器若仍是秒退（<12s 且输出含该错误），判定为旧版本遗留的坏缓存，自动删掉重下一次再跑。
+6. **实测**：1.19.2 + Forge 43.4.6 → 预取 66/66 → 安装器 29 秒完成 → 摊平 `1.19.2-forge-43.4.6`，版本页显示「完整实例」。
 
 ---
 

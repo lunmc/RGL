@@ -215,7 +215,7 @@ export async function installLoader(
       await fsp.rm(jar, { force: true })
     }
   }
-  if (!fs.existsSync(jar)) {
+  const fetchInstaller = async (): Promise<void> => {
     onProgress({ progress: base, message: `下载 ${LOADER_LABEL[loader]} 安装器` })
     let lastErr: unknown
     for (const url of urls) {
@@ -248,6 +248,7 @@ export async function installLoader(
       )
     }
   }
+  if (!fs.existsSync(jar)) await fetchInstaller()
 
   // 老 Forge（1.8.x）安装器只有 GUI，没有 --installClient：直接按 install_profile 落盘
   if (loader === 'forge') {
@@ -299,12 +300,18 @@ export async function installLoader(
       : `运行 ${LOADER_LABEL[loader]} 安装器`
   })
   const majorHint = javaMajorForMc(mcVersion)
+  let runJar = jar
   try {
-    await prepareForgeInstaller(jar, gameDir, mcVersion, (msg) =>
-      onProgress({ progress: 0.93, message: msg })
+    runJar = await prepareForgeInstaller(
+      jar,
+      gameDir,
+      mcVersion,
+      (msg) => onProgress({ progress: 0.93, message: msg }),
+      majorHint
     )
   } catch (e) {
     log.warn('安装器预处理失败，按原样运行', String(e))
+    runJar = jar
   }
   let installerRatio = 0.94
   // 安装器（尤其 Forge 的 Data/Patching 阶段）会刷几百行输出，界面进度只需每 250ms 更新一次
@@ -316,18 +323,41 @@ export async function installLoader(
     const short = message.length > 100 ? message.slice(0, 100) + '…' : message
     onProgress({ progress: installerRatio, message: short })
   }
-  const result: InstallerRunResult = await runInstaller(
-    jar,
-    gameDir,
-    (line) => {
-      emitInstaller(line.length > 110 ? line.slice(0, 110) + '…' : line)
-    },
-    majorHint,
-    (ratio, message) => {
-      installerRatio = Math.max(installerRatio, 0.94 + ratio * 0.055)
-      emitInstaller(message)
+  const runIt = (jarPath: string): Promise<InstallerRunResult & { elapsed: number }> => {
+    const startedAt = Date.now()
+    return runInstaller(
+      jarPath,
+      gameDir,
+      (line) => emitInstaller(line.length > 110 ? line.slice(0, 110) + '…' : line),
+      majorHint,
+      (ratio, message) => {
+        installerRatio = Math.max(installerRatio, 0.94 + ratio * 0.055)
+        emitInstaller(message)
+      }
+    ).then((r) => Object.assign(r, { elapsed: Date.now() - startedAt }))
+  }
+  let result = await runIt(runJar)
+
+  // 秒退（<15s）基本是安装器文件本身坏了：旧版本用 AdmZip 原地重写安装器留下的坏缓存，
+  // 删掉缓存重新下载一次再跑，用户不用手动清缓存
+  if (!result.ok && result.elapsed < 12_000 && /A problem installing was detected/i.test(result.output)) {
+    log.warn('安装器秒退，判定安装器文件损坏，重新下载后重试')
+    try {
+      await fsp.rm(jar, { force: true }).catch(() => undefined)
+      if (runJar !== jar) await fsp.rm(runJar, { force: true }).catch(() => undefined)
+      await fetchInstaller()
+      runJar = await prepareForgeInstaller(
+        jar,
+        gameDir,
+        mcVersion,
+        (msg) => onProgress({ progress: 0.93, message: msg }),
+        majorHint
+      )
+      result = await runIt(runJar)
+    } catch (e) {
+      log.warn('重新下载安装器失败', String(e))
     }
-  )
+  }
 
   if (!result.ok) {
     const netIssue = /ConnectException|timed out|UnknownHost|SSLHandshake/i.test(result.output)

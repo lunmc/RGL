@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import AdmZip from 'adm-zip'
 import { fetchJson, fetchText } from '../http'
 import { versionDir, versionJsonPath } from './vanilla'
@@ -457,63 +458,17 @@ export async function runInstaller(
  */
 export async function prepareForgeInstaller(
   installerJar: string,
-  gameDir: string,
-  mcVersion: string,
-  onProgress?: (message: string) => void
-): Promise<void> {
-  let zip: AdmZip
-  try {
-    zip = new AdmZip(installerJar)
-  } catch {
-    return
-  }
-  if (!zip.getEntry('install_profile.json')) return
-  let profile: any
-  try {
-    profile = JSON.parse(zip.readAsText('install_profile.json'))
-  } catch {
-    return
-  }
-  const processors: any[] = Array.isArray(profile.processors) ? profile.processors : []
-  const targets = processors.filter(
-    (p) => Array.isArray(p?.args) && p.args.includes('DOWNLOAD_MOJMAPS')
-  )
-  if (!targets.length) return
-
-  const token = profile.data?.MOJMAPS?.client
-  const output = token ? mavenTokenToFile(gameDir, String(token)) : null
-  if (!output) return
-
-  if (!fs.existsSync(output)) {
-    const url = await findClientMappingsUrl(zip, gameDir, mcVersion)
-    if (!url) return
-    try {
-      onProgress?.('提前下载 Mojang 映射文件（分段加速）')
-      // 映射文件约 8MB，piston 单连接常被压到几十 KB/s，这里固定走分段下载
-      const ok = await downloadMultiPart(url, output, { threads: 8, minSize: 1024 * 1024 })
-      if (!ok) {
-        log.warn('映射文件不支持分段，改用单线程')
-        await downloadFile(url, output)
-      }
-    } catch (e) {
-      log.warn('预下载 Mojang 映射失败，交回安装器自行处理', String(e))
-      return
-    }
-  }
-
-  let changed = false
-  for (const p of targets) {
-    if (!p.args.includes('--skipIfExists')) {
-      p.args.push('--skipIfExists')
-      changed = true
-    }
-  }
-  if (!changed) return
-  zip.updateFile('install_profile.json', Buffer.from(JSON.stringify(profile), 'utf8'))
-  zip.writeZip(installerJar)
-  log.info('安装器已改为使用本地映射文件')
+  _gameDir: string,
+  _mcVersion: string,
+  _onProgress?: (message: string) => void,
+  _majorHint?: number
+): Promise<string> {
+  // 这里曾经把安装器里的 DOWNLOAD_MOJMAPS 加上 --skipIfExists 复用预下载的映射文件，
+  // 但 1.19.x 的 installertools 不认这个参数：改完安装器 2 秒内直接
+  // "A problem installing was detected, install cannot continue"（1.19.2-43.4.6 实测必现）。
+  // 现在不改安装器：依赖库由 prefetch 预取，Mojang 映射交给安装器自己下（已强制 IPv4 并关 keep-alive）。
+  return installerJar
 }
-
 /** `[group:artifact:version:classifier@ext]` → libraries 下的真实路径 */
 function mavenTokenToFile(gameDir: string, token: string): string | null {
   const inner = token.trim().replace(/^\[|\]$/g, '')
