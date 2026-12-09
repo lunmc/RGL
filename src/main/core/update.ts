@@ -295,6 +295,33 @@ export async function applyUpdateFile(target: string, src: string): Promise<void
 }
 
 /**
+ * 清掉上一轮更新留下的东西：下载的 exe、助手用的临时配置目录。
+ * 在启动时调用，此时不会有用到一半的下载。
+ */
+export function cleanupUpdateLeftovers(): void {
+  const dir = updateDir()
+  let names: string[] = []
+  try {
+    names = fs.readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (name === 'apply-update.log') continue
+    const p = path.join(dir, name)
+    try {
+      if (name === 'helper-profile' || name === 'rgl-launcher' || name === 'logs') {
+        fs.rmSync(p, { recursive: true, force: true })
+      } else if (/\.exe$/i.test(name) || /\.tmp$/i.test(name) || /\.cmd$/i.test(name) || /\.ps1$/i.test(name)) {
+        fs.rmSync(p, { force: true })
+      }
+    } catch {
+      /* 被占用就下次再清 */
+    }
+  }
+}
+
+/**
  * 启动时清理同目录里带版本号的旧启动器（例如 RGL-0.1.2-x64.exe）。
  * 只匹配「RGL-数字.数字.数字…-架构.exe」，用户改过名或手动备份的文件不受影响。
  */
