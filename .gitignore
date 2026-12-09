@@ -1,0 +1,22 @@
+# 依赖与构建产物
+node_modules/
+out/
+release/
+dist/
+.tools/
+
+# 便携运行数据（配置、账号、日志、缓存、游戏与实例目录）
+rgl-launcher/
+.minecraft/
+instances/
+oftest*/
+tests-out/
+
+# 临时文件
+*.log
+.build.*
+.shot.*
+.selftest*/
+.DS_Store
+Thumbs.db
+docs/*.tmp.png

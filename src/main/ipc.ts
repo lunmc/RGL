@@ -1,0 +1,883 @@
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import path from 'node:path'
+import fs from 'node:fs'
+import type {
+  Account,
+  InstalledVersion,
+  JavaInfo,
+  JavaRuntimeManifest,
+  LaunchOptions,
+  LogLine,
+  ModFile,
+  ModSearchResult,
+  ModVersionInfo,
+  PackSearchQuery,
+  PackSource,
+  ProgressEvent,
+  SaveInfo,
+  Settings
+} from '../shared/types'
+import { store } from './store'
+import { checkUpdate } from './core/update'
+import { gamePaths, ensureDir, launcherDataDirSafe, defaultGameDir, portableRoot } from './paths'
+import { log } from './log'
+import {
+  FABRIC_API_PROJECT,
+  deleteVersion,
+  installFabricWithApi,
+  installLoader,
+  installLoaderWithCompanion,
+  installForgeWithOptifine,
+  installOptifineIntoInstance,
+  installOptifineVersion,
+  installVanilla,
+  listCompanionVersions,
+  listInstalledVersions
+} from './core/install'
+import { addonSupport, CompanionKind, LABY_DOWNLOAD_URL } from './core/install/addons'
+import { installLabyMod, listLabyModBuilds } from './core/install/labymod'
+import { listOptifineVersions } from './core/install/optifine'
+import { getVersionManifest } from './core/install/vanilla'
+import { listForgeVersions, listLoaderVersions, listNeoForgeVersions } from './core/install/loaders'
+import { detectJavas, installRuntime, listRuntimes, managedJavaDir, probeJava } from './core/java'
+import { createOfflineAccount } from './core/auth/offline'
+import { pollDeviceCode, refreshMicrosoft, startDeviceCode } from './core/auth/microsoft'
+import { yggdrasilLogin, probeServer } from './core/auth/yggdrasil'
+import { liveInteractiveLogin } from './core/auth/microsoft-live'
+import { buildLaunchCommand, killGame, launch } from './core/launch'
+import { contentDirFor, isolationInfo, setIsolated } from './core/instance'
+import { deleteMod, listMods, modsDirFor, toggleMod } from './core/mods'
+import { downloadVersionTo, installWithDependencies, listProjectVersions, searchProjects } from './core/modrinth'
+import { defaultExportName, exportInstance, importPack, probePack, type ExportFormat } from './core/packio'
+import { ensureInstanceEnvironment, type RepairProgress } from './core/repair'
+import { listPackFiles, listModFiles, modFilterMeta, packFilterMeta, searchModsUnified, searchPacks } from './core/pack-search'
+import { cfFileUrls, downloadCfFile, getCfProject, parseCurseRef, pickCfFile, searchCfMods } from './core/curseforge'
+import { backupSave, deleteSave, listSaves, savesDir } from './core/saves'
+import { closeHid, hidAvailable, listHidDevices, openHid, readHid } from './core/gamepad-hid'
+import { downloadFile } from './core/downloader'
+
+function send(channel: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    win.webContents.send(channel, payload)
+  }
+}
+
+/** 游戏原始日志完整写文件；界面只保留可读内容，去掉 log4j XML 外壳 */
+function cleanLaunchLog(line: LogLine): LogLine | null {
+  if (line.stream === 'launcher') return line
+  let text = line.text.replace(/\r$/, '')
+  const cdata = text.match(/<!\[CDATA\[([\s\S]*?)\]\]>/)
+  if (cdata) text = cdata[1]
+  else if (/^\s*<\/?log4j:/.test(text)) return null
+  else text = text.replace(/<\/?log4j:[^>]+>/g, '')
+  if (!text.trim()) return null
+  return { ...line, text }
+}
+
+/**
+ * 日志限流 + 连续重复折叠。每个 IPC 携带一批日志，渲染进程每批只更新一次，
+ * 防止高频警告把 UI 队列塞满，游戏退出后还继续播放几分钟前的消息。
+ */
+function createLaunchLogSink(): { push: (line: LogLine) => void; stop: () => void } {
+  let queue: LogLine[] = []
+  let timer: NodeJS.Timeout | null = null
+  let stopped = false
+  let lastText = ''
+  let lastAt = 0
+  let repeats = 0
+  let dropped = 0
+
+  const flush = (): void => {
+    if (timer) clearTimeout(timer)
+    timer = null
+    if (!queue.length && !dropped) return
+    const out = queue
+    queue = []
+    if (dropped) {
+      out.push({
+        stream: 'launcher',
+        time: Date.now(),
+        text: `日志产生过快，界面已省略 ${dropped} 条；完整原文见 logs/rgl-latest.log`
+      })
+      dropped = 0
+    }
+    send('launch:log', out)
+  }
+
+  const enqueue = (line: LogLine): void => {
+    if (queue.length >= 200) {
+      dropped += queue.length - 99
+      queue = queue.slice(-99)
+    }
+    queue.push(line)
+    if (!timer) timer = setTimeout(flush, 120)
+  }
+
+  return {
+    push: (line) => {
+      if (stopped) return
+      const cleaned = cleanLaunchLog(line)
+      if (!cleaned) return
+      const now = Date.now()
+      if (cleaned.stream !== 'launcher' && cleaned.text === lastText && now - lastAt < 3000) {
+        repeats++
+        return
+      }
+      if (repeats) {
+        enqueue({ stream: 'launcher', time: now, text: `上一条相同日志已折叠 ${repeats} 次` })
+        repeats = 0
+      }
+      lastText = cleaned.text
+      lastAt = now
+      enqueue(cleaned)
+      if (cleaned.stream === 'launcher' && /游戏进程已退出|启动失败/.test(cleaned.text)) flush()
+    },
+    stop: () => {
+      if (stopped) return
+      stopped = true
+      if (repeats) {
+        enqueue({ stream: 'launcher', time: Date.now(), text: `上一条相同日志已折叠 ${repeats} 次` })
+        repeats = 0
+      }
+      flush()
+    }
+  }
+}
+
+let activeLaunchLogSink: ReturnType<typeof createLaunchLogSink> | null = null
+
+let taskSeq = 0
+
+/** 新装版本一律成为完整实例：模组/存档/配置落在 versions/<版本> 这个目录里 */
+async function applyIsolationDefault(versionId: string): Promise<void> {
+  try {
+    await setIsolated(versionId, true)
+  } catch (e) {
+    log.warn('初始化实例目录失败', e)
+  }
+}
+
+function makeReporter(taskId: string) {
+  return (p: Partial<ProgressEvent> & { progress: number; message: string }): void => {
+    send('progress', {
+      taskId,
+      current: 0,
+      total: 0,
+      status: 'running',
+      ...p
+    } as ProgressEvent)
+  }
+}
+
+function runTask(
+  taskId: string,
+  fn: (report: ReturnType<typeof makeReporter>) => Promise<unknown>
+): void {
+  const report = makeReporter(taskId)
+  log.info('任务开始', taskId)
+  fn(report)
+    .then((data) => report({ progress: 1, message: '完成', status: 'done', data }))
+    .catch((e) => {
+      log.error('任务失败', taskId, String(e))
+      report({ progress: 0, message: e?.message ?? String(e), status: 'error', error: String(e?.message ?? e) })
+    })
+}
+
+export function registerIpc(): void {
+  /* -------------------------------- settings -------------------------------- */
+  ipcMain.handle('settings:get', () => store.settings)
+  ipcMain.handle('settings:set', (_e, patch: Partial<Settings>) => store.patchSettings(patch))
+  ipcMain.handle('settings:pickDir', async () => {
+    const r = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
+    return r.canceled ? null : r.filePaths[0]
+  })
+  ipcMain.handle('app:openPath', async (_e, p: string) => {
+    await shell.openPath(p)
+  })
+  // 便携化后的关键目录，设置页直接展示，方便判断数据到底落在哪
+  ipcMain.handle('app:paths', () => ({
+    root: portableRoot(),
+    config: launcherDataDirSafe(),
+    defaultGameDir: defaultGameDir()
+  }))
+  ipcMain.handle('app:openExternal', async (_e, url: string) => {
+    if (!/^https?:\/\//.test(url)) return
+    await shell.openExternal(url)
+  })
+
+  /* --------------------------------- 更新 --------------------------------- */
+  ipcMain.handle('update:check', (_e, force: boolean) => checkUpdate(Boolean(force)))
+  ipcMain.handle('update:version', () => app.getVersion())
+
+  /* -------------------------------- versions -------------------------------- */
+  ipcMain.handle('versions:list-manifest', async () => {
+    const m = await getVersionManifest()
+    return { latest: m.latest, versions: m.versions }
+  })
+  ipcMain.handle('versions:list-installed', (): InstalledVersion[] => {
+    return listInstalledVersions(store.settings.gameDir)
+  })
+  ipcMain.handle('versions:install-vanilla', (_e, versionId: string) => {
+    const taskId = `install-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const r = await installVanilla(store.settings.gameDir, versionId, (p) => report({ ...p }))
+      await applyIsolationDefault(r.versionId)
+      return { versionId: r.versionId }
+    })
+    return taskId
+  })
+  ipcMain.handle(
+    'versions:install-loader',
+    (_e, p: { mc: string; loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; loaderVersion: string }) => {
+      const taskId = `loader-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const r = await installLoader(store.settings.gameDir, p.mc, p.loader, p.loaderVersion, (x) =>
+          report({ ...x })
+        )
+        await applyIsolationDefault(r.versionId)
+        return { versionId: r.versionId }
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle(
+    'versions:loader-versions',
+    async (_e, p: { loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; mc: string }) => {
+      if (p.loader === 'fabric' || p.loader === 'quilt') return listLoaderVersions(p.loader, p.mc)
+      if (p.loader === 'neoforge') {
+        return (await listNeoForgeVersions(p.mc)).map((version, i) => ({ version, stable: i === 0 }))
+      }
+      return (await listForgeVersions(p.mc)).map((version, i) => ({ version, stable: i === 0 }))
+    }
+  )
+  ipcMain.handle('versions:delete', async (_e, versionId: string) => {
+    await deleteVersion(store.settings.gameDir, versionId)
+    return true
+  })
+  ipcMain.handle('versions:open-folder', async (_e, versionId: string) => {
+    const dir = path.join(gamePaths(store.settings.gameDir).versions, versionId)
+    await shell.openPath(dir)
+  })
+  ipcMain.handle('versions:content-dir', (_e, versionId: string) => contentDirFor(versionId))
+  ipcMain.handle('versions:isolation-info', (_e, versionId: string) => isolationInfo(versionId))
+  ipcMain.handle('versions:set-isolated', async (_e, versionId: string, on: boolean) => {
+    await setIsolated(versionId, on !== false)
+    return isolationInfo(versionId)
+  })
+  ipcMain.handle('versions:optifine-versions', async (_e, mc: string) => listOptifineVersions(mc))
+  // 新建 Forge 实例：可选顺带把 OptiFine 当模组放进同一个实例
+  ipcMain.handle(
+    'versions:install-forge',
+    (
+      _e,
+      p: {
+        mc: string
+        loaderVersion: string
+        optifine: { type: string; patch: string; filename: string } | null
+      }
+    ) => {
+      const taskId = `forge-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const r = await installForgeWithOptifine(
+          store.settings.gameDir,
+          p.mc,
+          p.loaderVersion,
+          p.optifine,
+          (x) => report({ ...x }),
+          applyIsolationDefault
+        )
+        await applyIsolationDefault(r.versionId)
+        return { versionId: r.versionId, optifine: Boolean(r.optifineFile) }
+      })
+      return taskId
+    }
+  )
+  // 把 OptiFine 当模组装进已存在的加载器实例（Forge 1.8.9~1.16.5）
+  ipcMain.handle(
+    'versions:install-optifine-mod',
+    (
+      _e,
+      p: { mc: string; targetVersionId: string; type: string; patch: string; filename: string }
+    ) => {
+      const taskId = `ofmod-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        await setIsolated(p.targetVersionId, true)
+        const r = await installOptifineIntoInstance(
+          store.settings.gameDir,
+          p.mc,
+          p,
+          p.targetVersionId,
+          (x) => report({ ...x })
+        )
+        return { file: r.file, modsDir: r.modsDir }
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle('versions:install-optifine', (_e, p: { mc: string; type: string; patch: string; filename: string }) => {
+    const taskId = `optifine-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const r = await installOptifineVersion(store.settings.gameDir, p.mc, p, (x) => report({ ...x }))
+      await applyIsolationDefault(r.versionId)
+      return { versionId: r.versionId }
+    })
+    return taskId
+  })
+
+  /* ------------------- 加载器 / 额外组件：支持哪些版本 ------------------- */
+  ipcMain.handle('versions:addon-support', async (_e, p: { mc: string }) => addonSupport(p.mc))
+  ipcMain.handle('versions:companion-versions', async (_e, p: { kind: CompanionKind; mc: string }) => {
+    const list = await listCompanionVersions(p.kind, p.mc)
+    return list.slice(0, 30).map((v) => ({ id: v.id, versionNumber: v.versionNumber, fileSize: v.fileSize }))
+  })
+  ipcMain.handle(
+    'versions:install-loader-with-companion',
+    (
+      _e,
+      p: {
+        mc: string
+        loader: 'fabric' | 'quilt'
+        loaderVersion: string
+        companion: CompanionKind | null
+        companionVersionId: string | null
+      }
+    ) => {
+      const taskId = `loader-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const r = await installLoaderWithCompanion(
+          store.settings.gameDir,
+          p.mc,
+          p.loader,
+          p.loaderVersion,
+          p.companion,
+          p.companionVersionId,
+          (x) => report({ ...x }),
+          applyIsolationDefault
+        )
+        await applyIsolationDefault(r.versionId)
+        return { versionId: r.versionId, companion: r.companionVersion }
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle('versions:labymod-download', async () => {
+    await shell.openExternal(LABY_DOWNLOAD_URL)
+    return true
+  })
+  ipcMain.handle('versions:labymod-versions', async (_e, p: { mc: string }) => listLabyModBuilds(p.mc))
+  ipcMain.handle(
+    'versions:install-labymod',
+    (_e, p: { mc: string; channel: 'production' | 'snapshot' }) => {
+      const taskId = `labymod-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const r = await installLabyMod(store.settings.gameDir, p.mc, p.channel, (x) => report({ ...x }))
+        await applyIsolationDefault(r.versionId)
+        return r
+      })
+      return taskId
+    }
+  )
+
+  /* ------------------- Fabric：加载器 + Fabric API 一起装 ------------------- */
+  ipcMain.handle('versions:fabric-api-versions', async (_e, p: { mc: string }) => {
+    const list = await listProjectVersions(FABRIC_API_PROJECT, p.mc, 'fabric')
+    return list.slice(0, 30).map((v) => ({
+      id: v.id,
+      versionNumber: v.versionNumber,
+      fileSize: v.fileSize
+    }))
+  })
+  ipcMain.handle(
+    'versions:install-fabric-with-api',
+    (_e, p: { mc: string; loaderVersion: string; apiVersionId: string | null }) => {
+      const taskId = `fabric-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const r = await installFabricWithApi(
+          store.settings.gameDir,
+          p.mc,
+          p.loaderVersion,
+          p.apiVersionId,
+          (x) => report({ ...x }),
+          applyIsolationDefault
+        )
+        await applyIsolationDefault(r.versionId)
+        return { versionId: r.versionId, api: r.api }
+      })
+      return taskId
+    }
+  )
+
+  /* -------------------------------- accounts -------------------------------- */
+  ipcMain.handle('accounts:list', () => ({
+    accounts: store.accounts,
+    activeId: store.activeAccountId
+  }))
+  ipcMain.handle('accounts:add-offline', (_e, name: string) => {
+    const acc = createOfflineAccount(name)
+    store.upsertAccount(acc)
+    if (!store.activeAccountId) store.activeAccountId = acc.id
+    return acc
+  })
+  ipcMain.handle('accounts:remove', (_e, id: string) => {
+    store.removeAccount(id)
+    return true
+  })
+  ipcMain.handle('accounts:set-active', (_e, id: string) => {
+    store.activeAccountId = id
+    return true
+  })
+  ipcMain.handle('accounts:ms-start', async () => {
+    const info = await startDeviceCode(store.settings.msClientId)
+    return info
+  })
+  ipcMain.handle('accounts:ms-poll', async (_e, deviceCode: string) => {
+    const r = await pollDeviceCode(deviceCode, store.settings.msClientId)
+    if (r.account) {
+      store.upsertAccount(r.account)
+      store.activeAccountId = r.account.id
+    }
+    return r
+  })
+  ipcMain.handle('accounts:ms-refresh', async (_e, id: string) => {
+    const acc = store.accounts.find((a) => a.id === id)
+    if (!acc) throw new Error('账号不存在')
+    const updated = await refreshMicrosoft(acc, store.settings.msClientId)
+    store.upsertAccount(updated)
+    return updated
+  })
+  // 内置应用经典授权（一个窗口搞定，开箱可用）
+  ipcMain.handle('accounts:ms-live-login', async (e) => {
+    const parent = BrowserWindow.fromWebContents(e.sender)
+    const acc = await liveInteractiveLogin(parent)
+    store.upsertAccount(acc)
+    store.activeAccountId = acc.id
+    return acc
+  })
+  ipcMain.handle('accounts:yggdrasil-login', async (_e, p: { server: string; username: string; password: string }) => {
+    const acc = await yggdrasilLogin(p.server, p.username, p.password)
+    store.upsertAccount(acc)
+    store.activeAccountId = acc.id
+    return acc
+  })
+  ipcMain.handle('accounts:probe-server', async (_e, server: string) => probeServer(server))
+
+  /* ---------------------------------- java ---------------------------------- */
+  ipcMain.handle('java:list', async (): Promise<JavaInfo[]> => detectJavas())
+  ipcMain.handle('java:list-runtimes', async (): Promise<JavaRuntimeManifest[]> => listRuntimes())
+  ipcMain.handle('java:install', (_e, major: number) => {
+    const taskId = `java-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const info = await installRuntime(major, (p, msg) => report({ progress: p, message: msg }))
+      return info
+    })
+    return taskId
+  })
+  ipcMain.handle('java:probe', async (_e, p: string) => probeJava(p))
+  ipcMain.handle('java:managed-dir', () => managedJavaDir())
+
+  /* --------------------------------- launch --------------------------------- */
+  ipcMain.handle('launch:start', async (_e, opts: LaunchOptions) => {
+    const account = store.accounts.find((a) => a.id === opts.accountId)
+    if (!account) throw new Error('请先选择账号')
+    const gameDir = store.settings.gameDir
+    const instanceDir = contentDirFor(opts.versionId, opts.instanceDir)
+    activeLaunchLogSink?.stop()
+    const sink = createLaunchLogSink()
+    activeLaunchLogSink = sink
+    sink.push({ stream: 'launcher', time: Date.now(), text: '正在准备启动…' })
+    try {
+      const r = await launch({ versionId: opts.versionId, gameDir, account, options: opts, instanceDir }, sink.push)
+      return { pid: r.pid, instanceDir }
+    } catch (e) {
+      sink.stop()
+      if (activeLaunchLogSink === sink) activeLaunchLogSink = null
+      throw e
+    }
+  })
+  ipcMain.handle('launch:kill', async () => {
+    await killGame()
+    activeLaunchLogSink?.stop()
+    activeLaunchLogSink = null
+    return true
+  })
+  ipcMain.handle('launch:preview', async (_e, opts: LaunchOptions) => {
+    const account = store.accounts.find((a) => a.id === opts.accountId) ?? {
+      id: 'preview',
+      type: 'offline',
+      name: 'Player',
+      uuid: '00000000000000000000000000000000',
+      accessToken: '0'
+    }
+    const cmd = await buildLaunchCommand({
+      versionId: opts.versionId,
+      gameDir: store.settings.gameDir,
+      account: account as Account,
+      options: opts,
+      instanceDir: contentDirFor(opts.versionId, opts.instanceDir)
+    })
+    return cmd
+  })
+
+  /* ---------------------------------- mods ---------------------------------- */
+  ipcMain.handle('mods:list', async (e, versionId: string): Promise<ModFile[]> => {
+    const dir = modsDirFor(contentDirFor(versionId))
+    ensureDir(dir)
+    const started = Date.now()
+    const list = await listMods(dir, {
+      onProgress: (done, total) => {
+        if (!e.sender.isDestroyed()) e.sender.send('mods:progress', { versionId, done, total })
+      }
+    })
+    log.info(`读取实例 ${versionId} 的模组：${list.length} 个，用时 ${Date.now() - started}ms`)
+    return list
+  })
+  ipcMain.handle('mods:toggle', async (_e, versionId: string, fileName: string) => {
+    return toggleMod(modsDirFor(contentDirFor(versionId)), fileName)
+  })
+  ipcMain.handle('mods:delete', async (_e, versionId: string, fileName: string) => {
+    await deleteMod(modsDirFor(contentDirFor(versionId)), fileName)
+    return true
+  })
+  ipcMain.handle('mods:open-folder', async (_e, versionId: string) => {
+    const dir = modsDirFor(contentDirFor(versionId))
+    ensureDir(dir)
+    await shell.openPath(dir)
+  })
+  ipcMain.handle(
+    'mods:search',
+    async (_e, p: { query: string; gameVersion?: string; loader?: string; offset?: number }): Promise<ModSearchResult[]> => {
+      // CurseForge 源不再强制要求 Key：无 Key 时自动走 MCIM / CurseTools 社区镜像
+      if (store.settings.modSource === 'curseforge') {
+        return searchCfMods(store.settings.curseforgeApiKey, { ...p, kind: 'mods' })
+      }
+      const r = await searchProjects({ ...p, projectType: 'mod', limit: 20 })
+      return r.results
+    }
+  )
+  ipcMain.handle('mods:search-unified', async (_e, p: PackSearchQuery) => searchModsUnified(p))
+  ipcMain.handle('mods:filter-meta', () => modFilterMeta())
+  ipcMain.handle(
+    'mods:files',
+    (_e, p: { source: PackSource; projectId: string; gameVersion?: string; loader?: string }) =>
+      listModFiles(p.source, p.projectId, p.gameVersion, p.loader)
+  )
+  ipcMain.handle(
+    'mods:install-cf-file',
+    async (
+      _e,
+      p: { versionId: string; fileId: number; fileName: string; fileSize?: number; title?: string }
+    ) => {
+      const dir = modsDirFor(contentDirFor(p.versionId))
+      ensureDir(dir)
+      const name = path.basename(p.fileName)
+      const dest = path.join(dir, name)
+      if (!(fs.existsSync(dest) && p.fileSize && fs.statSync(dest).size === p.fileSize)) {
+        await downloadFile(cfFileUrls(p.fileId, name), dest, undefined, p.fileSize || undefined)
+      }
+      return { file: dest, title: p.title ?? name, fileName: name, installed: [dest], missing: [] }
+    }
+  )
+  ipcMain.handle(
+    'mods:versions',
+    async (_e, p: { projectId: string; gameVersion?: string; loader?: string }): Promise<ModVersionInfo[]> =>
+      listProjectVersions(p.projectId, p.gameVersion, p.loader)
+  )
+  ipcMain.handle(
+    'mods:install',
+    async (
+      _e,
+      p: { versionId: string; version: ModVersionInfo; gameVersion?: string; loader?: string; projectId?: string }
+    ) => {
+      const dir = modsDirFor(contentDirFor(p.versionId))
+      const r = await installWithDependencies({
+        version: p.version,
+        destDir: dir,
+        gameVersion: p.gameVersion,
+        loader: p.loader,
+        rootProjectId: p.projectId
+      })
+      return { file: path.join(dir, r.installed[0] ?? ''), installed: r.installed, missing: r.missing }
+    }
+  )
+
+  /* ------------------------- CurseForge（无 Key 安装） ------------------------ */
+  ipcMain.handle('curse:preview', async (_e, p: { input: string; kind?: string }) => {
+    const ref = parseCurseRef(p.input)
+    if (!ref) throw new Error('无法识别，请输入 CurseForge 项目链接或数字 ID')
+    if (p.kind) ref.kind = p.kind as never
+    const project = await getCfProject(ref)
+    return {
+      id: project.id,
+      slug: project.slug,
+      kind: project.kind,
+      title: project.title,
+      summary: project.summary,
+      thumbnail: project.thumbnail,
+      downloads: project.downloads,
+      pageUrl: project.pageUrl,
+      files: project.files.slice(0, 60)
+    }
+  })
+
+  ipcMain.handle(
+    'mods:install-curse',
+    async (_e, p: { versionId: string; input: string; gameVersion?: string; loader?: string }) => {
+      const ref = parseCurseRef(p.input)
+      if (!ref) throw new Error('无法识别的 CurseForge 链接或 ID')
+      const project = await getCfProject({ ...ref, kind: ref.kind === 'mc-modpacks' ? 'mc-mods' : ref.kind })
+      const file = pickCfFile(project, {
+        gameVersion: p.gameVersion,
+        loader: p.loader,
+        fileId: ref.fileId
+      })
+      if (!file) throw new Error(`没有匹配 ${p.gameVersion ?? ''} ${p.loader ?? ''} 的文件`)
+      const dir = modsDirFor(contentDirFor(p.versionId))
+      const dest = await downloadCfFile(file, dir)
+      return { file: dest, title: project.title, fileName: path.basename(dest) }
+    }
+  )
+
+  ipcMain.handle('modpacks:install-curse', (_e, p: { input: string; gameVersion?: string }) => {
+    const ref = parseCurseRef(p.input)
+    if (!ref) throw new Error('无法识别的 CurseForge 链接或 ID')
+    const taskId = `pack-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      report({ progress: 0.01, message: '查询整合包信息' })
+      const project = await getCfProject({ ...ref, kind: 'mc-modpacks' })
+      // 与 PCL2-CE 一致：只安装用户选定的文件。后续阶段失败就原样报错，
+      // 不再自动换旧版本从头安装（那会让进度反复归零，并可能装出一堆重复实例）。
+      const file = pickCfFile(project, { gameVersion: p.gameVersion, fileId: ref.fileId, preferRelease: true })
+      if (!file) throw new Error('该整合包没有匹配的文件')
+      const tmp = path.join(launcherDataDirSafe(), 'tmp', `cf-pack-${file.id}.zip`)
+      report({ progress: 0.03, message: `下载 ${project.title} · ${file.display}` })
+      try {
+        await downloadFile(
+          cfFileUrls(file.id, file.name),
+          tmp,
+          (r, t) =>
+            report({
+              progress: t ? 0.03 + Math.min(1, r / t) * 0.07 : 0.06,
+              message: t ? `下载整合包 ${(r / 1048576).toFixed(1)}/${(t / 1048576).toFixed(1)} MB` : '下载整合包'
+            }),
+          file.size || undefined,
+          true
+        )
+      } catch (e) {
+        throw new Error(`整合包 ${file.display} 下载或校验失败，请稍后重试：${String(e)}`)
+      }
+      const result = await importPack(
+        store.settings.gameDir,
+        tmp,
+        { curseApiKey: store.settings.curseforgeApiKey },
+        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+      )
+      return { ...result, title: project.title }
+    })
+    return taskId
+  })
+
+  /* -------------------------------- modpacks -------------------------------- */
+  ipcMain.handle('modpacks:search', async (_e, p: PackSearchQuery) => searchPacks(p))
+  ipcMain.handle('modpacks:filter-meta', () => packFilterMeta())
+  ipcMain.handle('modpacks:files', (_e, p: { source: PackSource; projectId: string; gameVersion?: string }) =>
+    listPackFiles(p.source, p.projectId, p.gameVersion)
+  )
+  ipcMain.handle(
+    'modpacks:install-cf-file',
+    (_e, p: { projectId: string; fileId: number; fileName: string; fileSize?: number; title?: string }) => {
+      const taskId = `pack-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const tmp = path.join(launcherDataDirSafe(), 'tmp', `cf-pack-${p.fileId}.zip`)
+        report({ progress: 0.02, message: `下载 ${p.title ?? p.fileName}` })
+        try {
+          await downloadFile(
+            cfFileUrls(p.fileId, p.fileName),
+            tmp,
+            (r, t) =>
+              report({
+                progress: 0.02 + (t ? (r / t) * 0.08 : 0.04),
+                message: t ? `下载整合包 ${(r / 1048576).toFixed(1)}/${(t / 1048576).toFixed(1)} MB` : '下载整合包'
+              }),
+            p.fileSize || undefined,
+            true
+          )
+        } catch (e) {
+          throw new Error(`整合包 ${p.fileName} 下载或校验失败，请稍后重试：${String(e)}`)
+        }
+        return importPack(
+          store.settings.gameDir,
+          tmp,
+          { curseApiKey: store.settings.curseforgeApiKey },
+          (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+        )
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle('modpacks:versions', async (_e, p: { projectId: string; gameVersion?: string }) =>
+    listProjectVersions(p.projectId, p.gameVersion)
+  )
+  ipcMain.handle('modpacks:install', (_e, p: { version: ModVersionInfo }) => {
+    const taskId = `pack-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const tmp = path.join(launcherDataDirSafe(), 'tmp', p.version.fileName)
+      report({ progress: 0.01, message: '下载整合包' })
+      await downloadFile(p.version.downloadUrl, tmp, (r, t) =>
+        report({ progress: t ? (r / t) * 0.09 : 0.05, message: '下载整合包' }),
+        p.version.fileSize || undefined
+      )
+      const result = await importPack(
+        store.settings.gameDir,
+        tmp,
+        { curseApiKey: store.settings.curseforgeApiKey },
+        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+      )
+      return result
+    })
+    return taskId
+  })
+  ipcMain.handle('modpacks:probe-file', async () => {
+    const r = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: '整合包', extensions: ['mrpack', 'zip'] }]
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    const probe = await probePack(r.filePaths[0])
+    return probe
+  })
+  /** 拖入文件导入：直接按磁盘路径识别（文件对话框之外的入口） */
+  ipcMain.handle('modpacks:probe-archive', async (_e, archive: string) => {
+    if (typeof archive !== 'string' || !archive) throw new Error('没有读取到文件路径，请重新拖入')
+    const ext = path.extname(archive).toLowerCase()
+    if (ext !== '.zip' && ext !== '.mrpack') {
+      throw new Error(
+        ext
+          ? `不支持的文件类型：${ext}。可拖入 .mrpack / .zip 格式的整合包`
+          : '无法识别的文件，请拖入 .mrpack / .zip 格式的整合包'
+      )
+    }
+    let st: fs.Stats
+    try {
+      st = fs.statSync(archive)
+    } catch {
+      throw new Error(`文件不存在或无法读取：${path.basename(archive)}`)
+    }
+    if (st.isDirectory()) throw new Error('这是文件夹，请拖入整合包压缩文件（.mrpack / .zip）')
+    return probePack(archive)
+  })
+  ipcMain.handle(
+    'modpacks:import',
+    (
+      _e,
+      p: { archive: string; mc?: string; loader?: '' | 'forge' | 'neoforge' | 'fabric' | 'quilt'; loaderVersion?: string; name?: string }
+    ) => {
+      const taskId = `pack-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        const result = await importPack(
+          store.settings.gameDir,
+          p.archive,
+          {
+            curseApiKey: store.settings.curseforgeApiKey,
+            mc: p.mc,
+            loader: p.loader,
+            loaderVersion: p.loaderVersion,
+            name: p.name
+          },
+          (x) => report({ progress: x.progress, message: x.message })
+        )
+        return result
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle(
+    'modpacks:export',
+    async (_e, p: { versionId: string; format: ExportFormat; includeSaves?: boolean; version?: string }) => {
+      const suggested = defaultExportName(store.settings.gameDir, p.versionId, p.format)
+      const r = await dialog.showSaveDialog({
+        title: '导出整合包',
+        defaultPath: path.join(store.settings.gameDir, suggested),
+        filters: [
+          p.format === 'mrpack'
+            ? { name: 'Modrinth 整合包', extensions: ['mrpack'] }
+            : { name: '整合包压缩包', extensions: ['zip'] }
+        ]
+      })
+      if (r.canceled || !r.filePath) return null
+      const dest = r.filePath
+      const taskId = `export-${++taskSeq}`
+      runTask(taskId, async (report) => {
+        return exportInstance(
+          store.settings.gameDir,
+          p.versionId,
+          p.format,
+          dest,
+          { includeSaves: p.includeSaves, curseApiKey: store.settings.curseforgeApiKey, version: p.version },
+          (x) => report({ progress: x.progress, message: x.message })
+        )
+      })
+      return taskId
+    }
+  )
+  ipcMain.handle('modpacks:install-file', async () => {
+    const r = await dialog.showOpenDialog({
+      properties: ['openFile'],
+      filters: [{ name: '整合包', extensions: ['mrpack', 'zip'] }]
+    })
+    if (r.canceled || !r.filePaths[0]) return null
+    const probe = await probePack(r.filePaths[0])
+    if (probe.needsVersion) {
+      throw new Error('这个整合包没有声明 Minecraft 版本，请到「版本管理 → 导入整合包」选择版本与加载器后导入')
+    }
+    const taskId = `pack-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const result = await importPack(
+        store.settings.gameDir,
+        r.filePaths[0],
+        { curseApiKey: store.settings.curseforgeApiKey },
+        (x) => report({ progress: x.progress, message: x.message })
+      )
+      return result
+    })
+    return taskId
+  })
+  ipcMain.handle('versions:repair', (_e, versionId: string) => {
+    const taskId = `repair-${++taskSeq}`
+    runTask(taskId, async (report) => {
+      const progress: RepairProgress = (message, ratio) =>
+        report({ progress: Math.min(0.99, ratio ?? 0.3), message })
+      const actions = await ensureInstanceEnvironment(store.settings.gameDir, versionId, progress)
+      return { actions }
+    })
+    return taskId
+  })
+
+  /* --------------------------------- saves ---------------------------------- */
+  ipcMain.handle('saves:list', async (_e, versionId: string): Promise<SaveInfo[]> =>
+    listSaves(contentDirFor(versionId))
+  )
+  ipcMain.handle('saves:backup', async (_e, versionId: string, folder: string) =>
+    backupSave(contentDirFor(versionId), folder)
+  )
+  ipcMain.handle('saves:delete', async (_e, versionId: string, folder: string) => {
+    await deleteSave(contentDirFor(versionId), folder)
+    return true
+  })
+  ipcMain.handle('saves:open-folder', async (_e, versionId: string, folder?: string) => {
+    const dir = folder ? path.join(savesDir(contentDirFor(versionId)), folder) : savesDir(contentDirFor(versionId))
+    ensureDir(dir)
+    await shell.openPath(dir)
+  })
+
+  /* -------------------------------- gamepad --------------------------------- */
+  ipcMain.handle('gamepad:hid-devices', () => listHidDevices())
+  ipcMain.handle('gamepad:hid-available', () => hidAvailable())
+  ipcMain.handle('gamepad:open-hid', (_e, p: string) => openHid(p))
+  ipcMain.handle('gamepad:close-hid', (_e, p: string) => {
+    closeHid(p)
+    return true
+  })
+  ipcMain.handle('gamepad:read-hid', (_e, p: string) => readHid(p))
+}
+
+
