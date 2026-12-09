@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { UpdateInfo } from '@shared/types'
 import { Btn, Field, Switch, formatDate } from '../components/ui'
+import { UpdateDialog } from '../components/UpdatePrompt'
 import { useApp } from '../state/store'
 
 export function SettingsPage() {
@@ -11,6 +12,7 @@ export function SettingsPage() {
   const [version, setVersion] = useState('')
   const [update, setUpdate] = useState<UpdateInfo | null>(null)
   const [checking, setChecking] = useState(false)
+  const [confirm, setConfirm] = useState<UpdateInfo | null>(null)
 
   useEffect(() => {
     window.rgl.app.paths().then(setPaths).catch(() => undefined)
@@ -262,12 +264,8 @@ export function SettingsPage() {
               发行版页面
             </Btn>
             {update?.hasUpdate ? (
-              <Btn
-                variant="primary"
-                icon="download"
-                onClick={() => void window.rgl.app.openExternal(update.downloadUrl ?? update.pageUrl)}
-              >
-                下载 v{update.latest}
+              <Btn variant="primary" icon="download" onClick={() => setConfirm(update)}>
+                立即更新 v{update.latest}
               </Btn>
             ) : (
               <Btn variant="primary" icon="refresh" disabled={checking} onClick={() => void checkUpdate()}>
@@ -291,7 +289,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.1'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.2'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"
@@ -330,6 +328,8 @@ export function SettingsPage() {
           ))}
         </div>
       </div>
+
+      {confirm && <UpdateDialog info={confirm} onClose={() => setConfirm(null)} />}
     </div>
   )
 }

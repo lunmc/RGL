@@ -352,7 +352,7 @@ export interface TaskResult {
 
 export type IpcChannel =
   | 'settings:get' | 'settings:set' | 'settings:pickDir'
-  | 'update:check' | 'update:version'
+  | 'update:check' | 'update:version' | 'update:apply'
   | 'versions:list-manifest' | 'versions:list-installed' | 'versions:install-vanilla'
   | 'versions:install-loader' | 'versions:delete' | 'versions:open-folder'
   | 'versions:content-dir' | 'versions:set-instance-dir' | 'versions:set-isolated' | 'versions:isolation-info'
@@ -391,4 +391,17 @@ export interface UpdateInfo {
   downloadUrl?: string
   /** 结果来自当天缓存，这次没有发网络请求 */
   fromCache?: boolean
+}
+
+/** 自动更新进度（主进程 → 渲染进程） */
+export interface UpdateProgress {
+  phase: 'download' | 'replace'
+  received: number
+  total: number
+  percent: number
+}
+
+export interface ApplyUpdateResult {
+  restarted: boolean
+  message: string
 }

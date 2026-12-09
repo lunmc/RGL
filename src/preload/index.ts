@@ -21,7 +21,9 @@ import type {
   ProgressEvent,
   SaveInfo,
   Settings,
-  UpdateInfo
+  ApplyUpdateResult,
+  UpdateInfo,
+  UpdateProgress
 } from '../shared/types'
 
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> =>
@@ -40,7 +42,15 @@ const api = {
   },
   update: {
     check: (force = false) => invoke<UpdateInfo>('update:check', force),
-    version: () => invoke<string>('update:version')
+    version: () => invoke<string>('update:version'),
+    apply: () => invoke<ApplyUpdateResult>('update:apply'),
+    onProgress: (cb: (p: UpdateProgress) => void) => {
+      const h = (_e: unknown, p: UpdateProgress): void => cb(p)
+      ipcRenderer.on('update:progress', h)
+      return () => {
+        ipcRenderer.removeListener('update:progress', h)
+      }
+    }
   },
   versions: {
     manifest: () => invoke<{ latest: { release: string; snapshot: string }; versions: { id: string; type: string; url: string; time: string; releaseTime: string }[] }>('versions:list-manifest'),

@@ -18,7 +18,7 @@ import type {
   Settings
 } from '../shared/types'
 import { store } from './store'
-import { checkUpdate } from './core/update'
+import { applyUpdate, checkUpdate } from './core/update'
 import { gamePaths, ensureDir, launcherDataDirSafe, defaultGameDir, portableRoot } from './paths'
 import { log } from './log'
 import {
@@ -208,6 +208,14 @@ export function registerIpc(): void {
   /* --------------------------------- 更新 --------------------------------- */
   ipcMain.handle('update:check', (_e, force: boolean) => checkUpdate(Boolean(force)))
   ipcMain.handle('update:version', () => app.getVersion())
+  ipcMain.handle('update:apply', async () => {
+    const result = await applyUpdate((p) => {
+      for (const w of BrowserWindow.getAllWindows()) w.webContents.send('update:progress', p)
+    })
+    // 覆盖脚本已经在等主进程退出，这里尽快让位
+    if (result.restarted) setTimeout(() => app.quit(), 600)
+    return result
+  })
 
   /* -------------------------------- versions -------------------------------- */
   ipcMain.handle('versions:list-manifest', async () => {

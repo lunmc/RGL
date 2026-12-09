@@ -1,9 +1,18 @@
 # 变更日志
 
-RGL 从第一轮到第三十二轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
+RGL 从第一轮到第三十三轮的开发记录（含每轮的问题、方案与实测结果）。项目简介、安装与构建请看仓库根目录的 README。
 
 ---
 
+## 第三十三轮：更新改成覆盖当前文件并自动重启
+
+1. **一键更新**：更新弹窗从「去下载（开浏览器）」改成「立即更新」——主进程把发行版里的 exe 下到 `<配置目录>/update/`，边下边通过 `update:progress` 回报进度（弹窗里显示百分比和已下载/总大小），下完再用批处理脚本在启动器退出后覆盖、重启。
+2. **覆盖的是真实份**：electron-builder 的 portable 版运行时 `process.execPath` 指向临时解压目录里的副本，直接覆盖会白改，所以改成优先取 `PORTABLE_EXECUTABLE_FILE`（用户双击的那个 exe），日志里会打印这两个路径。
+3. **替换脚本**：`apply-update.cmd` 逐秒重试 `copy /y`（最多 90 次），成功后 `start` 新 exe、删掉下载包并自删；失败保留旧版本照常启动，过程写 `update/apply-update.log`。
+4. **安全门**：只在 `app.isPackaged` 且平台为 Windows 时自动替换（其他平台回退为打开发行版页面）；仓库版本不比本地新时拒绝覆盖，不会降级。
+5. **缓存修正**：当天缓存里的 `hasUpdate` 现在按实际 `app.getVersion()` 重算，覆盖升级后不会残留「有新版本」。
+6. 实测：用 0.1.1 的便携包（含本轮代码）放在 `E:\RGL\.updtest`，启动 → 弹出「发现新版本 0.1.2」→ 点「立即更新」→ 下载 75.8 MB → 脚本覆盖 `.updtest\RGL-test.exe` → 自动拉起，文件版本变成 0.1.2、`apply-update.log` 记录 `replaced`，验证了覆盖目标与重启链路。
+7. 版本号 0.1.2，已发布 Gitee 发行版 v0.1.2。截图：`docs/ui-round33-update-dialog.png`、`docs/ui-round33-settings-updated.png`。
 多平台 Minecraft 启动器，**手柄优先**设计：不接键鼠也能完成「选版本 → 选账号 → 启动」的全流程。
 
 技术栈：Electron 33 + React 18 + TypeScript + Vite（`electron-vite`），桌面端覆盖 Windows / macOS / Linux。

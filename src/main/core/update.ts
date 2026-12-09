@@ -1,9 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
-import type { ReleaseAsset, UpdateInfo } from '../../shared/types'
+import { spawn } from 'node:child_process'
+import { app, shell } from 'electron'
+import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
 import { fetchJson } from './http'
+import { RGL_UA } from './ua'
 import { log } from '../log'
 
 /**
@@ -110,7 +112,8 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
   const state = readState()
   const current = app.getVersion()
   if (!force && state.day === today() && state.info) {
-    return { ...state.info, current, fromCache: true }
+    // 缓存里的 hasUpdate 可能已经过时（版本刚被覆盖升级），按当前版本重算
+    return { ...state.info, current, hasUpdate: compareVersion(state.info.latest, current) > 0, fromCache: true }
   }
 
   let rel: GiteeRelease | null = null
@@ -131,7 +134,7 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
   if (fetchError) {
     log.warn('检查更新失败', String(fetchError))
     // 有旧数据就先给旧的；没有则把错误抛给调用方（手动检查会提示）
-    if (state.info) return { ...state.info, current, fromCache: true }
+    if (state.info) return { ...state.info, current, hasUpdate: compareVersion(state.info.latest, current) > 0, fromCache: true }
     throw new Error(`检查更新失败：${String(fetchError).replace(/^Error:\s*/, '').slice(0, 120)}`)
   }
 
@@ -175,4 +178,132 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
   writeState({ day: today(), info })
   log.info(`更新检查：当前 ${current} / 最新 ${latest}${info.hasUpdate ? '（有新版本）' : '（已是最新）'}`)
   return info
+}
+
+/* ------------------------------- 自动更新：下载 + 覆盖 + 重启 ------------------------------- */
+
+function updateDir(): string {
+  const dir = path.join(launcherDataDir(), 'update')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function assetFor(info: UpdateInfo): ReleaseAsset | undefined {
+  if (!info.downloadUrl) return undefined
+  return info.assets.find((a) => a.url === info.downloadUrl)
+}
+
+/** 下载新版本到 <配置目录>/update/，边下边回报进度 */
+async function downloadUpdate(info: UpdateInfo, onProgress: (p: UpdateProgress) => void): Promise<string> {
+  const url = info.downloadUrl
+  if (!url) throw new Error('发行版里没有可下载的安装包')
+  const asset = assetFor(info)
+  const name = asset?.name && /\.exe$/i.test(asset.name) ? asset.name : `RGL-${info.latest}-${process.arch}.exe`
+  const dest = path.join(updateDir(), name)
+  fs.rmSync(dest, { force: true })
+
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 10 * 60_000)
+  let res: Response
+  try {
+    res = await fetch(url, { headers: { 'User-Agent': RGL_UA }, signal: ac.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+  if (!res.ok || !res.body) throw new Error(`下载失败：HTTP ${res.status}`)
+
+  const total = Number(res.headers.get('content-length')) || asset?.size || 0
+  const out = fs.createWriteStream(dest)
+  let received = 0
+  try {
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      out.write(Buffer.from(chunk))
+      received += chunk.length
+      onProgress({
+        phase: 'download',
+        received,
+        total,
+        percent: total ? Math.min(99, Math.round((received / total) * 100)) : 0
+      })
+    }
+    await new Promise<void>((resolve, reject) => out.end(() => resolve()))
+  } catch (e) {
+    out.destroy()
+    fs.rmSync(dest, { force: true })
+    throw e
+  }
+  if (total && received !== total) {
+    fs.rmSync(dest, { force: true })
+    throw new Error(`下载不完整（${received}/${total} 字节），请重试`)
+  }
+  log.info(`更新包已下载：${dest}（${received} 字节）`)
+  return dest
+}
+
+/**
+ * 用批处理等主进程退出后把新 exe 覆盖到当前路径，再启动它。
+ * Windows 上运行中的 exe 不能直接覆盖，只能交给外部脚本做。
+ */
+function launchReplacer(src: string, target: string): void {
+  const dir = updateDir()
+  const script = path.join(dir, 'apply-update.cmd')
+  const logFile = path.join(dir, 'apply-update.log')
+  const q = (s: string): string => `"${s.replace(/"/g, '""')}"`
+  const body = [
+    '@echo off',
+    'setlocal',
+    `set "SRC=${src}"`,
+    `set "TGT=${target}"`,
+    `set "LOG=${logFile}"`,
+    `echo [%date% %time%] waiting for launcher exit >> "%LOG%"`,
+    'set /a N=0',
+    ':retry',
+    'copy /y "%SRC%" "%TGT%" >nul 2>&1',
+    'if not errorlevel 1 goto replaced',
+    'set /a N+=1',
+    'if %N% GEQ 90 goto failed',
+    'ping -n 2 127.0.0.1 >nul',
+    'goto retry',
+    ':replaced',
+    'echo [%date% %time%] replaced >> "%LOG%"',
+    'goto launch',
+    ':failed',
+    'echo [%date% %time%] replace-failed after %N% tries >> "%LOG%"',
+    ':launch',
+    'start "" "%TGT%"',
+    'ping -n 2 127.0.0.1 >nul',
+    'del "%SRC%" >nul 2>&1',
+    '(goto) 2>nul & del "%~f0"'
+  ].join('\r\n')
+  fs.writeFileSync(script, body, 'utf8')
+  log.info(`启动替换脚本：${script} → ${q(target)}`)
+  spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+
+/**
+ * 下载新版本并覆盖当前 exe，随后由外部脚本重启。
+ * 返回后调用方应尽快 app.quit()，否则文件一直被占用。
+ */
+export async function applyUpdate(onProgress: (p: UpdateProgress) => void): Promise<ApplyUpdateResult> {
+  if (!app.isPackaged) throw new Error('开发模式下不支持自动覆盖，请用打包版测试')
+  if (process.platform !== 'win32') {
+    const info = await checkUpdate(true)
+    await shell.openExternal(info.downloadUrl ?? info.pageUrl)
+    return { restarted: false, message: '当前平台请手动下载安装包' }
+  }
+
+  const info = (await checkUpdate(false)) as UpdateInfo
+  if (compareVersion(info.latest, info.current) <= 0) {
+    throw new Error(info.hasUpdate ? '当前版本比仓库发行版更新，已跳过' : '已经是最新版本')
+  }
+  if (!info.downloadUrl) throw new Error('发行版里没有可下载的 exe，请到发行版页面手动下载')
+
+  const file = await downloadUpdate(info, onProgress)
+  onProgress({ phase: 'replace', received: 1, total: 1, percent: 100 })
+  // 便携版（electron-builder portable）运行时真正的 exe 是临时解压目录里的那份，
+  // 要覆盖的是用户双击的那个文件，electron-builder 会把它放在 PORTABLE_EXECUTABLE_FILE。
+  const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+  log.info(`更新目标可执行文件：${target}（execPath=${process.execPath}）`)
+  launchReplacer(file, target)
+  return { restarted: true, message: `已下载 v${info.latest}，启动器即将重启` }
 }

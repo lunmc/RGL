@@ -20,3 +20,4 @@ tests-out/
 .DS_Store
 Thumbs.db
 docs/*.tmp.png
+.updtest*/
