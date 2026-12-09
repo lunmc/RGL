@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { app, shell } from 'electron'
 import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
@@ -241,66 +241,57 @@ async function downloadUpdate(info: UpdateInfo, onProgress: (p: UpdateProgress) 
 }
 
 /**
- * 等主进程退出后把新 exe 覆盖到当前路径，再启动它。
- * 用批处理是因为它在这个环境里能以 detached 方式活过父进程退出（powershell.exe 不行）；
- * 脚本按 GBK 写盘，这样中文文件名不会因代码页变成乱码。
+ * 下载好的新版本 exe 本身就是更新助手：以 --apply-update 启动它，
+ * 它用独立 user-data-dir 跑一个无窗口实例，等旧进程退出后立刻覆盖，再拉起新版本。
+ * 这样就无需批处理、无需 ping 等待，覆盖在几百毫秒内完成。
  */
 function launchReplacer(src: string, target: string): void {
-  const dir = updateDir()
-  const script = path.join(dir, 'apply-update.cmd')
-  const logFile = path.join(dir, 'apply-update.log')
-  const body = [
-    '@echo off',
-    'setlocal',
-    `set "SRC=${src}"`,
-    `set "TGT=${target}"`,
-    `set "LOG=${logFile}"`,
-    'set "DIR="',
-    'for %%I in ("%TGT%") do set "DIR=%%~dpI"',
-    'echo [%time%] waiting for launcher exit>>"%LOG%"',
-    'set /a N=0',
-    ':retry',
-    'copy /y "%SRC%" "%TGT%" >nul 2>&1',
-    'if not errorlevel 1 goto replaced',
-    'set /a N+=1',
-    'if %N% GEQ 90 goto failed',
-    'ping -n 2 127.0.0.1 >nul',
-    'goto retry',
-    ':replaced',
-    'echo [%time%] replaced>>"%LOG%"',
-    'rem 清掉同目录里带版本号的旧启动器；用户改过名的文件不匹配，名字会保留',
-    'for %%F in ("%DIR%RGL-*.exe") do (',
-    '  if /I not "%%~fF"=="%TGT%" del /f /q "%%~fF" >nul 2>&1',
-    ')',
-    'goto launch',
-    ':failed',
-    'echo [%time%] replace-failed after %N% tries>>"%LOG%"',
-    ':launch',
-    'start "" "%TGT%"',
-    'ping -n 2 127.0.0.1 >nul',
-    'del "%SRC%" >nul 2>&1',
-    '(goto) 2>nul & del "%~f0"'
-  ].join('\r\n')
-  writeGbk(script, body)
-  log.info(`启动替换脚本：${script} → ${target}`)
-  spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  const profile = path.join(updateDir(), 'helper-profile')
+  spawn(src, ['--apply-update', target, `--user-data-dir=${profile}`], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true
+  }).unref()
+  log.info(`已启动更新助手：${src} → ${target}`)
 }
 
-/** 用系统的 GBK(936) 代码页写批处理：cmd 按本地代码页解析，中文路径才不会乱码 */
-function writeGbk(file: string, text: string): void {
-  const tmp = `${file}.tmp`
-  fs.writeFileSync(tmp, text, 'utf8')
-  const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32\\WindowsPowerShell\\v1.0\\powershell.exe')
-  const cmd = [
-    `$t = [IO.File]::ReadAllText('${tmp.replace(/'/g, "''")}', [Text.Encoding]::UTF8)`,
-    `[IO.File]::WriteAllText('${file.replace(/'/g, "''")}', $t, [Text.Encoding]::GetEncoding(936))`
-  ].join('; ')
-  const r = spawnSync(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true })
-  fs.rmSync(tmp, { force: true })
-  if (r.status !== 0) {
-    // 转码失败就退回 UTF-8 + 代码页 65001
-    fs.writeFileSync(file, `chcp 65001 >nul\r\n${text}`, 'utf8')
+/**
+ * 更新助手主体：轮询把下载好的 exe 覆盖到目标路径（每 150ms 一次），成功后拉起目标并退出。
+ * 覆盖沿用原文件名，所以用户改过名的启动器不会变名字。
+ */
+export async function applyUpdateFile(target: string, src: string): Promise<void> {
+  const logFile = path.join(updateDir(), 'apply-update.log')
+  const say = (m: string): void => {
+    try {
+      fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${m}\r\n`)
+    } catch {
+      /* 日志写不了也不影响更新 */
+    }
   }
+  say(`helper start → ${target}`)
+  const launchTarget = (): void => {
+    try {
+      spawn(target, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    } catch (e) {
+      say(`launch failed: ${String(e)}`)
+    }
+  }
+  for (let i = 0; i < 400; i++) {
+    try {
+      fs.copyFileSync(src, target)
+      say(`replaced after ${i} tries`)
+      launchTarget()
+      setTimeout(() => app.exit(0), 300)
+      return
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code ?? String(e)
+      if (i % 20 === 0) say(`retry ${i}: ${code}`)
+      await new Promise((r) => setTimeout(r, 150))
+    }
+  }
+  say('replace-failed')
+  launchTarget()
+  setTimeout(() => app.exit(0), 300)
 }
 
 /**

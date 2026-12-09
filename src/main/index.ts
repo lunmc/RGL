@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import dns from 'node:dns'
 import { registerIpc } from './ipc'
-import { cleanupOldLaunchers } from './core/update'
+import { applyUpdateFile, cleanupOldLaunchers } from './core/update'
 import { installLoader, installVanilla } from './core/install'
 import { log } from './log'
 import { store } from './store'
@@ -256,6 +256,16 @@ async function runCli(argv: string[]): Promise<void> {
     process.stdout.write(`\r[${(p.progress * 100).toFixed(1).padStart(5)}%] ${p.message.slice(0, 70).padEnd(70)}`)
   }
   try {
+    if (argv.includes('--apply-update')) {
+      // 更新助手：新版本 exe 自己等旧进程退出、覆盖目标、再拉起
+      const i = argv.indexOf('--apply-update')
+      const target = argv[i + 1]
+      const src = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+      log.info('更新助手启动', target, src)
+      await applyUpdateFile(target, src)
+      app.exit(0)
+      return
+    }
     if (argv.includes('--set-isolated')) {
       const i = argv.indexOf('--set-isolated')
       const [id, on] = argv.slice(i + 1, i + 3)
@@ -594,7 +604,8 @@ const cliMode =
   process.argv.includes('--labymod-versions') ||
   process.argv.includes('--install-companion') ||
   process.argv.includes('--dry-launch') ||
-  process.argv.includes('--launch-test')
+  process.argv.includes('--launch-test') ||
+  process.argv.includes('--apply-update')
 
 app.whenReady().then(async () => {
   // 更新上来以后，把同目录里带版本号的旧启动器清掉
