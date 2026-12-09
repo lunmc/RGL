@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { app, shell } from 'electron'
 import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
@@ -241,67 +241,50 @@ async function downloadUpdate(info: UpdateInfo, onProgress: (p: UpdateProgress) 
 }
 
 /**
- * 用批处理等主进程退出后把新 exe 覆盖到当前路径，再启动它。
- * Windows 上运行中的 exe 不能直接覆盖，只能交给外部脚本做。
+ * 用 PowerShell 脚本等主进程退出后把新 exe 覆盖到当前路径，再启动它。
+ * 批处理会按本地代码页读文件，中文文件名会变乱码；PowerShell 走 Unicode，更稳。
  */
 function launchReplacer(src: string, target: string): void {
   const dir = updateDir()
-  const script = path.join(dir, 'apply-update.cmd')
+  const script = path.join(dir, 'apply-update.ps1')
   const logFile = path.join(dir, 'apply-update.log')
-  const q = (s: string): string => `"${s.replace(/"/g, '""')}"`
-  // cmd.exe 默认按本地代码页读脚本，路径里有中文会变乱码；优先换成 8.3 短路径
-  const shortPath = (p: string): string | null => {
-    try {
-      const r = spawnSync('cmd.exe', ['/c', `for %I in ("${p}") do @echo %~sI`], {
-        encoding: 'utf8',
-        windowsHide: true
-      })
-      const out = (r.stdout || '').trim()
-      if (out && /^[\x20-\x7e]+$/.test(out)) return out
-    } catch {
-      /* 卷上关了 8.3 就退回 UTF-8 代码页 */
-    }
-    return null
-  }
-  const srcArg = shortPath(src) ?? src
-  const tgtArg = shortPath(target) ?? target
-  const needUnicode = /[^\x20-\x7e]/.test(srcArg) || /[^\x20-\x7e]/.test(tgtArg)
+  const ps = (s: string): string => `'${s.replace(/'/g, "''")}'`
   const body = [
-    '@echo off',
-    ...(needUnicode ? ['chcp 65001 >nul'] : []),
-    'setlocal',
-    `set "SRC=${srcArg}"`,
-    `set "TGT=${tgtArg}"`,
-    `set "LOG=${logFile}"`,
-    `set "DIR="`,
-    `for %%I in ("%TGT%") do set "DIR=%%~dpI"`,
-    `echo [%date% %time%] waiting for launcher exit >> "%LOG%"`,
-    'set /a N=0',
-    ':retry',
-    'copy /y "%SRC%" "%TGT%" >nul 2>&1',
-    'if not errorlevel 1 goto replaced',
-    'set /a N+=1',
-    'if %N% GEQ 90 goto failed',
-    'ping -n 2 127.0.0.1 >nul',
-    'goto retry',
-    ':replaced',
-    'echo [%date% %time%] replaced >> "%LOG%"',
-    'rem 清理同目录下带版本号的旧启动器；用户改过名的文件不匹配，名字会保留',
-    'for %%F in ("%DIR%RGL-*-x64.exe" "%DIR%RGL-*-arm64.exe" "%DIR%RGL-*-ia32.exe") do (',
-    '  if /I not "%%~fF"=="%TGT%" del /f /q "%%~fF" >nul 2>&1',
-    ')',
-    'goto launch',
-    ':failed',
-    'echo [%date% %time%] replace-failed after %N% tries >> "%LOG%"',
-    ':launch',
-    'start "" "%TGT%"',
-    'ping -n 2 127.0.0.1 >nul',
-    'del "%SRC%" >nul 2>&1',
-    '(goto) 2>nul & del "%~f0"'
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$src = ${ps(src)}`,
+    `$tgt = ${ps(target)}`,
+    `$log = ${ps(logFile)}`,
+    "Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] waiting for launcher exit')",
+    '$ok = $false',
+    'for ($i = 0; $i -lt 120; $i++) {',
+    '  try {',
+    '    Copy-Item -LiteralPath $src -Destination $tgt -Force -ErrorAction Stop',
+    '    $ok = $true',
+    '    break',
+    '  } catch { Start-Sleep -Milliseconds 750 }',
+    '}',
+    'if ($ok) {',
+    "  Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] replaced')",
+    '  $dir = Split-Path -LiteralPath $tgt -Parent',
+    '  $self = [IO.Path]::GetFullPath($tgt)',
+    "  Get-ChildItem -LiteralPath $dir -Filter 'RGL-*.exe' -File |",
+    "    Where-Object { $_.Name -match '^RGL-\\d+\\.\\d+\\.\\d+.*\\.exe$' -and $_.FullName -ne $self } |",
+    '    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }',
+    '} else {',
+    "  Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format s) + '] replace-failed')",
+    '}',
+    'Start-Process -FilePath $tgt',
+    'Start-Sleep -Seconds 2',
+    'Remove-Item -LiteralPath $src -Force',
+    'Remove-Item -LiteralPath $PSCommandPath -Force'
   ].join('\r\n')
-  fs.writeFileSync(script, body, needUnicode ? 'utf8' : 'ascii')
-  log.info(`启动替换脚本：${script} → ${q(target)}`)
-  spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  fs.writeFileSync(script, body, 'utf8')
+  log.info(`启动替换脚本：${script} → ${target}`)
+  spawn(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script],
+    { detached: true, stdio: 'ignore', windowsHide: true }
+  ).unref()
 }
 
 /**
