@@ -21,3 +21,5 @@ tests-out/
 Thumbs.db
 docs/*.tmp.png
 .updtest*/
+
+.seed-*.exe

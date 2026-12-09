@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { app, shell } from 'electron'
 import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
@@ -249,11 +249,29 @@ function launchReplacer(src: string, target: string): void {
   const script = path.join(dir, 'apply-update.cmd')
   const logFile = path.join(dir, 'apply-update.log')
   const q = (s: string): string => `"${s.replace(/"/g, '""')}"`
+  // cmd.exe 默认按本地代码页读脚本，路径里有中文会变乱码；优先换成 8.3 短路径
+  const shortPath = (p: string): string | null => {
+    try {
+      const r = spawnSync('cmd.exe', ['/c', `for %I in ("${p}") do @echo %~sI`], {
+        encoding: 'utf8',
+        windowsHide: true
+      })
+      const out = (r.stdout || '').trim()
+      if (out && /^[\x20-\x7e]+$/.test(out)) return out
+    } catch {
+      /* 卷上关了 8.3 就退回 UTF-8 代码页 */
+    }
+    return null
+  }
+  const srcArg = shortPath(src) ?? src
+  const tgtArg = shortPath(target) ?? target
+  const needUnicode = /[^\x20-\x7e]/.test(srcArg) || /[^\x20-\x7e]/.test(tgtArg)
   const body = [
     '@echo off',
+    ...(needUnicode ? ['chcp 65001 >nul'] : []),
     'setlocal',
-    `set "SRC=${src}"`,
-    `set "TGT=${target}"`,
+    `set "SRC=${srcArg}"`,
+    `set "TGT=${tgtArg}"`,
     `set "LOG=${logFile}"`,
     `set "DIR="`,
     `for %%I in ("%TGT%") do set "DIR=%%~dpI"`,
@@ -281,7 +299,7 @@ function launchReplacer(src: string, target: string): void {
     'del "%SRC%" >nul 2>&1',
     '(goto) 2>nul & del "%~f0"'
   ].join('\r\n')
-  fs.writeFileSync(script, body, 'utf8')
+  fs.writeFileSync(script, body, needUnicode ? 'utf8' : 'ascii')
   log.info(`启动替换脚本：${script} → ${q(target)}`)
   spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
 }
