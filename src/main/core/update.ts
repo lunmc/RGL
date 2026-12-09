@@ -18,7 +18,7 @@ import { log } from '../log'
  */
 
 export const GITEE_REPO = 'JBountyWave/rgl'
-const RELEASES_API = `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases?page=1&per_page=10&direction=desc`
+const RELEASES_API = `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases?page=1&per_page=30&direction=desc`
 export const RELEASES_PAGE = `https://gitee.com/${GITEE_REPO}/releases`
 
 interface State {
@@ -108,12 +108,34 @@ export function checkUpdate(force = false): Promise<UpdateInfo> {
   return p
 }
 
+/**
+ * 从发行版列表里挑「版本号最大」的一条。
+ * 不能只看最新发布的那条：补发旧版本、按顺序发的多个版本都会让中间版本排在前面，
+ * 只认版本号才能保证任何旧版本都能一次跳到最新。
+ */
+function pickLatestRelease(list: GiteeRelease[]): GiteeRelease | null {
+  const tagged = list.filter((r) => /\d/.test(String(r.tag_name ?? '')))
+  const withExe = tagged.filter((r) => (r.assets ?? []).some((a) => /\.exe$/i.test(a.name ?? '')))
+  const pool = withExe.length ? withExe : tagged
+  let best: GiteeRelease | null = null
+  for (const r of pool) {
+    if (!best || compareVersion(String(r.tag_name), String(best.tag_name)) > 0) best = r
+  }
+  return best
+}
+
 async function runCheck(force: boolean): Promise<UpdateInfo> {
   const state = readState()
   const current = app.getVersion()
   if (!force && state.day === today() && state.info) {
-    // 缓存里的 hasUpdate 可能已经过时（版本刚被覆盖升级），按当前版本重算
-    return { ...state.info, current, hasUpdate: compareVersion(state.info.latest, current) > 0, fromCache: true }
+    // 缓存里的 hasUpdate 可能已经过时（版本刚被覆盖升级），按当前版本重算。
+    // 本地版本已经追上缓存里的「最新」时，说明今天后面又发过更新的版本，重新请求一次，
+    // 这样刚更新完就能立刻知道有没有更新的版本，而不是等到第二天。
+    const cachedLatest = state.info.latest
+    if (compareVersion(current, cachedLatest) <= 0) {
+      return { ...state.info, current, hasUpdate: compareVersion(cachedLatest, current) > 0, fromCache: true }
+    }
+    log.info(`更新缓存落后于当前版本（缓存 ${cachedLatest} / 本地 ${current}），重新检查`)
   }
 
   let rel: GiteeRelease | null = null
@@ -125,8 +147,7 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
       retries: 1
     })
     const arr = Array.isArray(list) ? list : []
-    arr.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))
-    rel = arr.find((r) => String(r.tag_name ?? '').trim()) ?? null
+    rel = pickLatestRelease(arr)
   } catch (e) {
     fetchError = e
   }
