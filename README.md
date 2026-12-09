@@ -5,11 +5,11 @@ Rastar Group Launcher 是一个**手柄优先**的 Minecraft 启动器：不接�
 - 技术栈：Electron 33 + React 18 + TypeScript + Vite（electron-vite）
 - 平台：Windows（便携 exe）/ macOS / Linux
 - 许可证：MIT
-- 当前版本：**0.1.2**
+- 当前版本：**0.1.5**
 
 ## 下载
 
-便携版在 [Releases](https://gitee.com/JBountyWave/rgl/releases) 页面提供，下载 `RGL-<版本>-x64.exe` 直接双击运行，无需安装。启动器每天第一次打开时会自动检查一次新版本，设置页也能手动检查；发现新版本点「立即更新」即可，启动器自己下载、覆盖当前 exe 并重启到新版本，不需要手动换文件。
+便携版在 [Releases](https://gitee.com/JBountyWave/rgl/releases) 页面提供，下载 `RGL-x64.exe` 直接双击运行，无需安装（文件名不带版本号，下载即最新版）。启动器每天第一次打开时会自动检查一次新版本，设置页也能手动检查；只有仓库里有比本地更新的版本才会提示，点「立即更新」后启动器自己下载、覆盖当前 exe 并重启到新版本，不需要手动换文件。更新会沿用你给启动器起的名字（改过名就继续用那个名字），并顺手清理目录里带版本号的旧启动器文件。
 
 配置、缓存、Java、日志都在 exe 同级的 `rgl-launcher` 目录，游戏目录默认是同级的 `.minecraft`，两者都不会被新版本覆盖。
 
