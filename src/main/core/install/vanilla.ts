@@ -187,7 +187,7 @@ export async function planAssets(gameDir: string, assetIndexId: string): Promise
   // 统一用官方地址，交给 mirrorUrl() 转镜像；镜像挂了 Downloader 会自动回退官方源
   const base = 'https://resources.download.minecraft.net'
   const items: DownloadItem[] = []
-  for (const obj of Object.values(index.objects)) {
+  for (const [name, obj] of Object.entries(index.objects)) {
     const hash = obj.hash
     const sub = hash.slice(0, 2)
     items.push({
@@ -195,6 +195,8 @@ export async function planAssets(gameDir: string, assetIndexId: string): Promise
       dest: path.join(gp.objects, sub, hash),
       sha1: hash,
       size: obj.size,
+      // 界面上显示资源对象名（minecraft/sounds/...），而不是 40 位哈希，方便看懂在下一堆什么
+      label: name,
       // 资源文件缺一两张不至于玩不了，不该因为它整包失败
       optional: true
     })
@@ -243,7 +245,13 @@ export async function ensureLibraries(
     const url =
       lib.downloads?.artifact?.url ??
       `${(lib.url ?? 'https://libraries.minecraft.net/').replace(/\/?$/, '/')}${rel}`
-    items.push({ url, dest, sha1: lib.downloads?.artifact?.sha1, size: lib.downloads?.artifact?.size })
+    items.push({
+      url,
+      dest,
+      sha1: lib.downloads?.artifact?.sha1,
+      size: lib.downloads?.artifact?.size,
+      label: rel.split('/').slice(-1)[0]
+    })
   }
   if (!items.length) return 0
   const dl = new Downloader({

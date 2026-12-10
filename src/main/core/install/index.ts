@@ -50,8 +50,16 @@ import { installForgeJarMod } from './forge-jarmod'
 import { log } from '../../log'
 import { resolveMcVersion } from '../mc-version'
 import { installOptifine, installOptifineMod } from './optifine'
+import type { ActiveDownload } from '../../../shared/types'
 
-export type Progress = (p: { progress: number; message: string; current?: number; total?: number }) => void
+export type Progress = (p: {
+  progress: number
+  message: string
+  current?: number
+  total?: number
+  speed?: number
+  active?: ActiveDownload[]
+}) => void
 
 /** 按 MC 版本推断所需 Java 大版本 */
 export function javaMajorForMc(mc: string): number {
@@ -135,7 +143,9 @@ export async function installVanilla(
         progress: 0.06 + (p.done / Math.max(p.total, 1)) * 0.5,
         message: `下载 ${p.current}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`,
         current: p.done,
-        total: p.total
+        total: p.total,
+        speed: p.speed,
+        active: p.active
       })
   })
   const libRes = await dl.run(plan.items)
@@ -161,7 +171,9 @@ export async function installVanilla(
           progress: 0.58 + (p.done / Math.max(p.total, 1)) * 0.38,
           message: `资源 ${p.done}/${p.total}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`,
           current: p.done,
-          total: p.total
+          total: p.total,
+          speed: p.speed,
+          active: p.active
         })
     })
     // 大文件先排队：几十 MB 的音频/材质在末尾单独收尾会拖很久，

@@ -98,10 +98,30 @@ export interface ProgressEvent {
   /** 已完成文件数 */
   current?: number
   total?: number
+  /** 当前聚合速度（字节/秒） */
+  speed?: number
+  /** 正在进行的下载明细：每个文件 / 每个分段用的是哪个源、实际多快 */
+  active?: ActiveDownload[]
   status: 'running' | 'done' | 'error' | 'cancelled'
   error?: string
   /** 任务完成时的附加结果 */
   data?: unknown
+}
+
+/** 一个正在跑的下载连接（单文件下载，或多通道分段里的一段） */
+export interface ActiveDownload {
+  /** 显示名：文件名，分段时带「段 3/10」 */
+  name: string
+  /** 实际在用的源（主机名） */
+  host: string
+  /** 这条连接已收字节 */
+  bytes: number
+  /** 这条连接的总字节（未知为 0） */
+  total: number
+  /** 这条连接的实时速度（字节/秒） */
+  speed: number
+  /** 是否是多通道分段中的一段 */
+  part?: boolean
 }
 
 export interface JavaInfo {

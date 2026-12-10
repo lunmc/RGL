@@ -19,12 +19,15 @@ import {
 import { store } from '../store'
 import { log } from '../log'
 import { RGL_UA } from './ua'
+import type { ActiveDownload } from '../../shared/types'
 
 export interface DownloadItem {
   url: string
   dest: string
   sha1?: string
   size?: number
+  /** 界面上显示的友好名字（资源对象名、库坐标等）；缺省用文件名 */
+  label?: string
   /** 允许失败：资源文件、个别已被 Mojang 下架的库，缺了不阻断整个安装 */
   optional?: boolean
   /** 下载后需要执行的额外动作（例如解压 natives） */
@@ -39,6 +42,21 @@ export interface DownloadProgress {
   current: string
   /** 近几秒的平均速度（字节/秒），界面用来显示 MB/s */
   speed?: number
+  /** 正在进行的连接明细（文件/分段 + 源 + 实时速度），界面展开后能看到 */
+  active?: ActiveDownload[]
+}
+
+/** 一条正在跑的连接（下载器内部统计用） */
+interface ConnRec {
+  name: string
+  host: string
+  part: boolean
+  bytes: number
+  total: number
+  /** 上一次采样时的字节与时间，用来算实时速度 */
+  lastB: number
+  lastT: number
+  speed: number
 }
 
 export function sha1File(file: string): Promise<string> {
@@ -60,6 +78,15 @@ export function fmtSpeed(bps: number | undefined): string {
 export function downloadConcurrency(multiplier = 1): number {
   const base = Number(store.settings.concurrency) || 32
   return Math.max(4, Math.min(160, Math.round(base * multiplier)))
+}
+
+/** 取 URL 的主机名，界面里用来显示「这个文件走的是哪个源」 */
+function hostOf(u: string): string {
+  try {
+    return new URL(u).host
+  } catch {
+    return u
+  }
 }
 
 async function fileOk(item: DownloadItem): Promise<boolean> {
@@ -121,6 +148,71 @@ export class Downloader {
   }
 
   private bytesNow = 0
+
+  /** 正在跑的连接：key → 统计记录（界面展开后靠它显示「哪个文件 / 哪一段走哪个源、多快」） */
+  private conns = new Map<string, ConnRec>()
+  private connSeq = 0
+  /** 定时把连接明细推给界面的回调，pass() 里挂上 */
+  private liveEmit: ((cur: string) => void) | null = null
+  private liveCur = '下载中'
+
+  /** 开始记录一条连接 */
+  connBegin(info: {
+    name: string
+    host: string
+    part?: boolean
+    bytes?: number
+    total?: number
+  }): string {
+    const key = `c${++this.connSeq}`
+    const now = Date.now()
+    this.conns.set(key, {
+      name: info.name,
+      host: info.host,
+      part: Boolean(info.part),
+      bytes: info.bytes ?? 0,
+      total: info.total ?? 0,
+      lastB: info.bytes ?? 0,
+      lastT: now,
+      speed: 0
+    })
+    return key
+  }
+
+  /** 更新这条连接已收字节 */
+  connBytes(key: string, bytes: number): void {
+    const r = this.conns.get(key)
+    if (r) r.bytes = bytes
+  }
+
+  /** 连接结束（下完、换源、失败都走这里） */
+  connEnd(key: string): void {
+    this.conns.delete(key)
+  }
+
+  /** 当前连接明细快照：速度按与上次采样的差值算，再平滑一下避免数字乱跳 */
+  private connSnapshot(): ActiveDownload[] {
+    const now = Date.now()
+    const out: ActiveDownload[] = []
+    for (const r of this.conns.values()) {
+      const dt = now - r.lastT
+      if (dt > 250) {
+        const inst = ((r.bytes - r.lastB) / dt) * 1000
+        r.speed = r.speed ? r.speed * 0.5 + inst * 0.5 : inst
+        r.lastB = r.bytes
+        r.lastT = now
+      }
+      out.push({
+        name: r.name,
+        host: r.host,
+        bytes: r.bytes,
+        total: r.total,
+        speed: Math.max(0, r.speed),
+        part: r.part
+      })
+    }
+    return out.sort((a, b) => b.speed - a.speed).slice(0, 40)
+  }
 
   async run(
     items: DownloadItem[]
@@ -186,15 +278,23 @@ export class Downloader {
       const now = Date.now()
       if (!force && now - lastEmit < 120) return
       lastEmit = now
+      if (current) this.liveCur = current
       this.opts.onProgress?.({
         done: Math.min(ctx.total, done),
         total: ctx.total,
         bytes,
         totalBytes: ctx.totalBytes,
         current,
-        speed: this.speed()
+        speed: this.speed(),
+        active: this.connSnapshot()
       })
     }
+    // 文件都很大时，光靠「下完一个才报一次」界面会一格不动；
+    // 这里每 600ms 主动推一次连接明细（哪个文件/分段、哪个源、多快）
+    const liveTimer = setInterval(() => {
+      if (this.conns.size) this.liveEmit?.(this.liveCur)
+    }, 600)
+    this.liveEmit = (cur) => emit(cur, true)
 
     const worker = async (): Promise<void> => {
       while (true) {
@@ -286,7 +386,13 @@ export class Downloader {
     emit(this.opts.label ?? '准备中', true)
     // 预热只做一次：第二轮重试时测速数据已经有了，再测一遍纯属浪费
     if (firstPass) await this.warmup(items)
-    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(count, 1)) }, worker))
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(count, 1)) }, worker))
+    } finally {
+      clearInterval(liveTimer)
+      this.liveEmit = null
+      this.conns.clear()
+    }
     emit('完成', true)
     return { downloaded, skipped, failed, done, bytes }
   }
@@ -387,7 +493,14 @@ export class Downloader {
             threads: (item.size ?? 0) >= 8 * 1024 * 1024 ? 10 : 6,
             minSize: 8 * 1024 * 1024,
             expectedSize: item.size,
-            expectedSha1: item.sha1
+            expectedSha1: item.sha1,
+            label: item.label,
+            // 把每一段的真实连接登记进来，界面上能看到「段 3/10 走 mirror.hkmc.online 1.2MB/s」
+            onConn: {
+              begin: (c) => this.connBegin(c),
+              bytes: (k, n) => this.connBytes(k, n),
+              end: (k) => this.connEnd(k)
+            }
           })
           if (ok) return
         }
@@ -414,6 +527,15 @@ export class Downloader {
             ;(liveBody as unknown as { cancel?: () => Promise<void> })?.cancel?.().catch(() => undefined)
           }
         }, 1_500)
+            // 登记这条单流连接：界面上显示「jna-5.14.0.jar · resources.download.minecraft.net · 3.2MB/s」
+            const self = this
+            const connKey = this.connBegin({
+              name: item.label ?? path.basename(item.dest),
+              host: hostOf(url),
+              part: false,
+              bytes: have,
+              total: item.size ?? 0
+            })
         try {
           const res = await fetch(url, {
             headers: {
@@ -435,6 +557,7 @@ export class Downloader {
               transform(chunk: Buffer, _e, cb) {
                 lastByte = Date.now()
                 got += chunk.length
+                self.connBytes(connKey, have + got)
                 cb(null, chunk)
               }
             })
@@ -466,6 +589,7 @@ export class Downloader {
         } finally {
           clearInterval(guard)
           clearTimeout(hardTimer)
+          self.connEnd(connKey)
         }
       } catch (e) {
         lastErr = e
@@ -613,6 +737,14 @@ export async function downloadMultiPart(
     expectedSha1?: string
     deepZipValidation?: boolean
     minSize?: number
+    /** 显示用名字（分段明细里带「段 3/10」） */
+    label?: string
+    /** 把每一段的真实连接登记给调用方（界面用来显示「哪一段走哪个源、多快」） */
+    onConn?: {
+      begin: (c: { name: string; host: string; part?: boolean; bytes?: number; total?: number }) => string
+      bytes: (key: string, n: number) => void
+      end: (key: string) => void
+    }
   } = {}
 ): Promise<boolean> {
   const input = [...new Set((Array.isArray(urls) ? urls : [urls]).filter(Boolean))]
@@ -702,6 +834,15 @@ export async function downloadMultiPart(
       const partBytes = done
       let ws: ReturnType<typeof fs.createWriteStream> | undefined
       let watchdog: NodeJS.Timeout | undefined
+      // 这一段这次走的是哪个源：登记给界面（段序号 + 主机 + 已收/本段长度）
+      const partName = `${opts.label ?? path.basename(dest)} · 段 ${i + 1}/${threads}`
+      const connKey = opts.onConn?.begin({
+        name: partName,
+        host: hostOf(url),
+        part: true,
+        bytes: done,
+        total: len
+      })
       try {
         armStall()
         const res = await fetch(url, {
@@ -723,6 +864,7 @@ export async function downloadMultiPart(
             lastByteAt = Date.now()
             armStall()
             emit()
+            if (connKey) opts.onConn?.bytes(connKey, done)
             cb(null, c)
           }
         })
@@ -757,6 +899,7 @@ export async function downloadMultiPart(
       } finally {
         if (stallTimer) clearTimeout(stallTimer)
         if (watchdog) clearInterval(watchdog)
+        if (connKey) opts.onConn?.end(connKey)
       }
       }
     }
