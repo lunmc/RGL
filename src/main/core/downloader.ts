@@ -87,6 +87,10 @@ export class Downloader {
       concurrency?: number
       onProgress?: (p: DownloadProgress) => void
       label?: string
+      /** 允许个别文件失败（资源类）：失败只记录，不打断整批 */
+      softFail?: boolean
+      /** 第一轮失败的文件自动换源再拉一遍（最后官方源兜底） */
+      retryFailed?: boolean
     } = {}
   ) {}
 
@@ -118,28 +122,75 @@ export class Downloader {
 
   private bytesNow = 0
 
-  async run(items: DownloadItem[]): Promise<{ downloaded: number; skipped: number; failed: { dest: string; url: string; error: string }[] }> {
+  async run(
+    items: DownloadItem[]
+  ): Promise<{ downloaded: number; skipped: number; failed: { dest: string; url: string; error: string }[] }> {
+    const total = items.length
+    const ctx = {
+      done: 0,
+      bytes: 0,
+      total,
+      totalBytes: items.reduce((s, i) => s + (i.size ?? 0), 0)
+    }
+    const first = await this.pass(items, ctx, true)
+    let downloaded = first.downloaded
+    let skipped = first.skipped
+    let failed = first.failed
+    // 第二轮：第一轮没下到的（多半是某个源对这几个文件限流、或者一直「能连但不给数据」）
+    // 统统换源再拉一遍，镜像都不行时队尾还有官方源兜底。这是「最后校验 + 补下载」那一步。
+    if (!this.aborted && failed.length && this.opts.retryFailed) {
+      log.warn(`${failed.length} 个文件第一轮没下到，换源重试`)
+      // 轮转指针错开一格，第二轮会先挑别的源
+      this.rr += 1
+      const second = await this.pass(
+        failed.map((f) => f.item),
+        { ...ctx, done: first.done, bytes: first.bytes },
+        false
+      )
+      downloaded += second.downloaded
+      skipped += second.skipped
+      failed = second.failed
+    }
+    if (this.aborted) throw new Error('已取消')
+    return { downloaded, skipped, failed: failed.map((f) => f.info) }
+  }
+
+  private async pass(
+    items: DownloadItem[],
+    ctx: { done: number; bytes: number; total: number; totalBytes: number },
+    firstPass: boolean
+  ): Promise<{
+    downloaded: number
+    skipped: number
+    done: number
+    bytes: number
+    failed: { item: DownloadItem; info: { dest: string; url: string; error: string } }[]
+  }> {
     const concurrency = Math.max(1, this.opts.concurrency ?? 16)
     this.limit = concurrency
-    const total = items.length
-    const totalBytes = items.reduce((s, i) => s + (i.size ?? 0), 0)
-    let done = 0
-    let bytes = 0
+    this.inFlight = 0
+    // count 是本轮队列长度；进度仍按整批的 total 报，第二轮补下载时进度条不会跳回 0
+    const count = items.length
+    let done = ctx.done
+    let bytes = ctx.bytes
     let downloaded = 0
     let skipped = 0
     let cursor = 0
     let lastEmit = 0
-    const failed: { dest: string; url: string; error: string }[] = []
+    const failed: { item: DownloadItem; info: { dest: string; url: string; error: string } }[] = []
+    const record = (item: DownloadItem, error: string): void => {
+      failed.push({ item, info: { dest: item.dest, url: item.url, error } })
+    }
 
     const emit = (current: string, force = false) => {
       const now = Date.now()
       if (!force && now - lastEmit < 120) return
       lastEmit = now
       this.opts.onProgress?.({
-        done,
-        total,
+        done: Math.min(ctx.total, done),
+        total: ctx.total,
         bytes,
-        totalBytes,
+        totalBytes: ctx.totalBytes,
         current,
         speed: this.speed()
       })
@@ -156,7 +207,7 @@ export class Downloader {
           continue
         }
         const idx = cursor++
-        if (idx >= total) return
+        if (idx >= count) return
         const item = items[idx]
         this.inFlight++
         try {
@@ -179,7 +230,7 @@ export class Downloader {
           const harmless = item.optional || /HTTP 404/.test(msg)
           if (harmless) {
             log.warn('跳过下载', item.url, msg)
-            failed.push({ dest: item.dest, url: item.url, error: msg })
+            record(item, msg)
             done++
             emit(path.basename(item.dest))
             continue
@@ -209,9 +260,22 @@ export class Downloader {
               continue
             }
             log.error('下载失败（限流重试仍未成功）', item.url, lastMsg)
+            if (this.opts.softFail) {
+              // 资源这类缺了也能启动的东西：记下来，最后一轮换源补下载，不打断整批
+              record(item, lastMsg)
+              done++
+              emit(path.basename(item.dest))
+              continue
+            }
             throw new Error(`下载失败: ${path.basename(item.dest)} (${item.url}) - ${lastMsg}`)
           }
           log.error('下载失败', item.url, msg)
+          if (this.opts.softFail) {
+            record(item, msg)
+            done++
+            emit(path.basename(item.dest))
+            continue
+          }
           throw new Error(`下载失败: ${path.basename(item.dest)} (${item.url}) - ${msg}`)
         } finally {
           this.inFlight--
@@ -220,11 +284,11 @@ export class Downloader {
     }
 
     emit(this.opts.label ?? '准备中', true)
-    await this.warmup(items)
-    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(total, 1)) }, worker))
+    // 预热只做一次：第二轮重试时测速数据已经有了，再测一遍纯属浪费
+    if (firstPass) await this.warmup(items)
+    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(count, 1)) }, worker))
     emit('完成', true)
-    if (this.aborted) throw new Error('已取消')
-    return { downloaded, skipped, failed }
+    return { downloaded, skipped, failed, done, bytes }
   }
 
   /**
@@ -330,17 +394,26 @@ export class Downloader {
         const startedAt = Date.now()
         // 别用「总时长 60s」的上限：慢源下 20MB 的文件本来就要两分钟，
         // 到点一掐就从头重下，永远下不完。改成「30 秒没有新数据才算卡死」。
+        // 另外还得防「能连上、一滴一滴给数据」的源：十几秒才给 1KB 时上面的
+        // 空闲判断永远不会触发（大小一直在变），安装就会卡在最后几个文件上
+        // 一动不动。所以再加两条：单次尝试不超过这个文件剩下的时间预算，
+        // 以及平均速度低于 20KB/s 就直接换源。
+        const budgetLeft = Math.max(10_000, deadline - Date.now())
         // 断点续传：.part 已经有一部分就带 Range 接着下，别每次重来。
         const have = fs.existsSync(tmp) ? (await fsp.stat(tmp)).size : 0
         const ctrl = new AbortController()
         let lastByte = Date.now()
+        let got = 0
         let liveBody: BodyInit | undefined
+        const hardTimer = setTimeout(() => ctrl.abort(), budgetLeft)
         const guard = setInterval(() => {
-          if (Date.now() - lastByte > 30_000) {
+          const idle = Date.now() - lastByte
+          const elapsed = Date.now() - startedAt
+          if (idle > 25_000 || (elapsed > 12_000 && got / (elapsed / 1000) < 20 * 1024)) {
             ctrl.abort()
             ;(liveBody as unknown as { cancel?: () => Promise<void> })?.cancel?.().catch(() => undefined)
           }
-        }, 2_000)
+        }, 1_500)
         try {
           const res = await fetch(url, {
             headers: {
@@ -361,6 +434,7 @@ export class Downloader {
             const ticker = new Transform({
               transform(chunk: Buffer, _e, cb) {
                 lastByte = Date.now()
+                got += chunk.length
                 cb(null, chunk)
               }
             })
@@ -391,6 +465,7 @@ export class Downloader {
           return
         } finally {
           clearInterval(guard)
+          clearTimeout(hardTimer)
         }
       } catch (e) {
         lastErr = e

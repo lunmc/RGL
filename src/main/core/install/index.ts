@@ -129,6 +129,7 @@ export async function installVanilla(
   const libStart = Date.now()
   const dl = new Downloader({
     concurrency: downloadConcurrency(),
+    retryFailed: true,
     onProgress: (p) =>
       onProgress({
         progress: 0.06 + (p.done / Math.max(p.total, 1)) * 0.5,
@@ -151,6 +152,10 @@ export async function installVanilla(
     // 资源都是几十 KB 的小文件，瓶颈在往返延迟：连接开得多才快（HMCL 也是几十路）
     const assetDl = new Downloader({
       concurrency: downloadConcurrency(),
+      // 资源缺了也能启动：先记下来继续跑，第一轮都跑完后统一换源补一遍
+      // （镜像对这个文件限流/不给数据是最常见的，换到官方源基本都能补齐）
+      softFail: true,
+      retryFailed: true,
       onProgress: (p) =>
         onProgress({
           progress: 0.58 + (p.done / Math.max(p.total, 1)) * 0.38,
