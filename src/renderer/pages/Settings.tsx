@@ -215,8 +215,8 @@ export function SettingsPage() {
               value={settings.downloadSource}
               onChange={(e) => patch({ downloadSource: e.target.value as 'official' | 'bmclapi' })}
             >
-              <option value="bmclapi">BMCLAPI 镜像（国内推荐）</option>
-              <option value="official">Mojang 官方源</option>
+              <option value="bmclapi">自动镜像（BMCLAPI / HKMC / FastMirror 按实测速度选）</option>
+              <option value="official">仅 Mojang 官方源</option>
             </select>
           </Field>
           <Field label={`下载并发数：${settings.concurrency}（越高越快，被限流时会自动降）`}>
@@ -290,7 +290,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.13'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.14'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"

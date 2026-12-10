@@ -126,6 +126,7 @@ export async function installVanilla(
   )
 
   onProgress({ progress: 0.06, message: '下载客户端与依赖库' })
+  const libStart = Date.now()
   const dl = new Downloader({
     concurrency: downloadConcurrency(),
     onProgress: (p) =>
@@ -136,13 +137,17 @@ export async function installVanilla(
         total: p.total
       })
   })
-  await dl.run(plan.items)
+  const libRes = await dl.run(plan.items)
+  log.info(
+    `客户端与依赖库：${libRes.downloaded} 个 / ${((Date.now() - libStart) / 1000).toFixed(1)}s`
+  )
 
   onProgress({ progress: 0.57, message: '解析资源索引' })
   const assetItems = await planAssets(gameDir, plan.versionJson.assetIndex?.id ?? plan.versionJson.assets ?? '')
   let assetFailed = 0
   if (assetItems.length) {
     onProgress({ progress: 0.58, message: `下载资源文件 (${assetItems.length})` })
+    const assetStart = Date.now()
     // 资源都是几十 KB 的小文件，瓶颈在往返延迟：连接开得多才快（HMCL 也是几十路）
     const assetDl = new Downloader({
       concurrency: downloadConcurrency(),
@@ -154,7 +159,30 @@ export async function installVanilla(
           total: p.total
         })
     })
-    assetFailed = (await assetDl.run(assetItems)).failed.length
+    // 大文件先排队：几十 MB 的音频/材质在末尾单独收尾会拖很久，
+    // 先把它们丢进去和小文件一起并行，整体完成时间明显缩短
+    assetItems.sort((a, b) => (b.size ?? 0) - (a.size ?? 0))
+    // 资源缺失不影响启动，所以给整段设一个上限：万一某个源对个别文件
+    // 一直返错又不超时，不能让安装无限挂着
+    const assetBudget = Math.max(
+      240_000,
+      Math.min(2_400_000, (assetItems.reduce((s, i) => s + (i.size ?? 0), 0) / 1048576) * 1400)
+    )
+    let budgetTimer: NodeJS.Timeout | undefined
+    const assetRes = await Promise.race([
+      assetDl.run(assetItems).catch(() => null),
+      new Promise<null>((resolve) => {
+        budgetTimer = setTimeout(() => {
+          assetDl.abort()
+          resolve(null)
+        }, assetBudget)
+      })
+    ])
+    if (budgetTimer) clearTimeout(budgetTimer)
+    assetFailed = assetRes ? assetRes.failed.length : assetItems.length
+    log.info(
+      `资源文件：${assetItems.length - assetFailed}/${assetItems.length} 个 / ${((Date.now() - assetStart) / 1000).toFixed(1)}s`
+    )
   }
 
   onProgress({ progress: 0.97, message: '整理旧版资源目录' })

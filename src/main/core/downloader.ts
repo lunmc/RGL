@@ -5,7 +5,17 @@ import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import AdmZip from 'adm-zip'
-import { isMirrorBadStatus, mirrorUrl, noteSourceFail, noteSourceOk, penalizeMirror, sourceCandidates, sourceSpeed } from './http'
+import {
+  candidateWeight,
+  isMirrorBadStatus,
+  mirrorUrl,
+  noteSourceFail,
+  noteSourceOk,
+  penalizeMirror,
+  sourceCandidates,
+  sourceSpeed,
+  spreadCandidates
+} from './http'
 import { store } from '../store'
 import { log } from '../log'
 import { RGL_UA } from './ua'
@@ -68,6 +78,8 @@ export class Downloader {
   /** 当前的活跃连接数上限（遇 429 会自动降，之后慢慢回升） */
   private limit = 0
   private inFlight = 0
+  /** 小文件分摊到多源时的轮转计数 */
+  private rr = 0
   private samples: { t: number; bytes: number }[] = []
 
   constructor(
@@ -227,14 +239,19 @@ export class Downloader {
       const t0 = Date.now()
       try {
         const res = await fetch(url, {
-          headers: { Range: 'bytes=0-65535', 'User-Agent': RGL_UA, 'Accept-Encoding': 'identity' },
+          headers: { Range: 'bytes=0-1048575', 'User-Agent': RGL_UA, 'Accept-Encoding': 'identity' },
           signal: AbortSignal.timeout(8000)
         })
         if (!res.ok && res.status !== 206) {
           noteSourceFail(url)
           return
         }
-        const buf = Buffer.from(await res.arrayBuffer())
+        const buf = Buffer.from(
+          await Promise.race([
+            res.arrayBuffer(),
+            new Promise<never>((_, rej) => setTimeout(() => rej(new Error('probe timeout')), 10_000))
+          ])
+        )
         noteSourceOk(url, buf.length, Math.max(1, Date.now() - t0))
       } catch {
         noteSourceFail(url)
@@ -265,56 +282,116 @@ export class Downloader {
 
   private async fetchOne(item: DownloadItem): Promise<void> {
     await fsp.mkdir(path.dirname(item.dest), { recursive: true })
-    // 镜像失败时回退官方源（item.url 本身可能已经是镜像地址，所以两种顺序都试）
-    const candidates = (): string[] => sourceCandidates(item.url)
+    // 镜像失败时回退官方源（item.url 本身可能已经是镜像地址，所以两种顺序都试）。
+    // 首个源按权重轮转，让多个镜像同时分担小文件，而不是全压在最快的那个上。
+    const candidates = (): string[] => {
+      const healthy = spreadCandidates(item.url)
+      if (healthy.length <= 1) return sourceCandidates(item.url)
+      const slots: string[] = []
+      for (const u of healthy) {
+        const w = candidateWeight(u)
+        for (let k = 0; k < w; k++) slots.push(u)
+      }
+      const first = slots[this.rr++ % slots.length]
+      // 健康的源排前面轮转，但官方源等「刚才失败过、被暂时剔除」的候选也要留在队尾兜底，
+      // 否则镜像全部 403 时就没得换了
+      const rest = healthy.filter((u) => u !== first)
+      const tailOnly = sourceCandidates(item.url).filter((u) => u !== first && !rest.includes(u))
+      return [first, ...rest, ...tailOnly]
+    }
     const urls = candidates()
     let lastErr: unknown
+    // 单个文件的总时限：某些源会对个别文件一直返错/挂住，不能让它们无限重试把整批拖死。
+    // 超时就放弃这一项（资源类文件缺失不影响启动，安装结束会提示补全）。
+    const deadline = Date.now() + 150_000
     for (let attempt = 0; attempt < 6; attempt++) {
+      if (Date.now() > deadline) {
+        log.warn('单文件下载超时，先跳过', item.url, String(lastErr ?? ''))
+        break
+      }
       const list = candidates()
       const url = list[attempt % list.length]
       const isMirrorTarget = url !== item.url
       const tmp = `${item.dest}.part`
       try {
-        // 客户端 jar、java 运行时这类大文件走分段下载，避免单连接被限速
-        if ((item.size ?? 0) >= 3 * 1024 * 1024) {
-          const ok = await downloadMultiPart(url, item.dest, {
+        // 客户端 jar、java 运行时这类大文件走分段下载，避免单连接被限速；
+        // 分段会同时用多个镜像，单段失败自动换源，最后统一校验
+        // 只有压缩包（客户端 jar、安装器、库）才走分段：这些文件大、源支持 Range。
+        // 音频这类资源走单线程 + 断点续传更稳（分段在慢源上容易反复超时，反而更慢）。
+        if ((item.size ?? 0) >= 8 * 1024 * 1024 && /\.(jar|zip|mrpack)$/i.test(item.dest)) {
+          const ok = await downloadMultiPart(list, item.dest, {
             threads: (item.size ?? 0) >= 8 * 1024 * 1024 ? 10 : 6,
-            minSize: 3 * 1024 * 1024,
+            minSize: 8 * 1024 * 1024,
             expectedSize: item.size,
             expectedSha1: item.sha1
           })
           if (ok) return
         }
         const startedAt = Date.now()
-        const res = await fetch(url, {
-          headers: { 'User-Agent': RGL_UA, Connection: 'keep-alive' },
-          signal: AbortSignal.timeout(60_000)
-        })
-        if (isMirrorBadStatus(res.status) && isMirrorTarget) penalizeMirror()
-        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
-        const expected = Number(res.headers.get('content-length') ?? 0)
-        await pipeline(Readable.fromWeb(res.body as any), fs.createWriteStream(tmp))
-        // 连接中途断开时 pipeline 不一定报错，用实际大小兜底，避免留下半截 jar
-        const actualSize = (await fsp.stat(tmp)).size
-        // 记录这条源的实测速度：镜像「能连但不给数据」时靠它自动让位给官方
-        noteSourceOk(url, actualSize, Date.now() - startedAt)
-        if (expected && actualSize !== expected) {
-          await fsp.rm(tmp, { force: true })
-          throw new Error(`文件不完整 (${actualSize}/${expected} 字节)`)
-        }
-        if (item.size && actualSize !== item.size) {
-          await fsp.rm(tmp, { force: true })
-          throw new Error(`大小不符 (期望 ${item.size}, 实际 ${actualSize})`)
-        }
-        if (item.sha1) {
-          const actual = await sha1File(tmp)
-          if (actual !== item.sha1) {
-            await fsp.rm(tmp, { force: true })
-            throw new Error(`校验失败 (期望 ${item.sha1}, 实际 ${actual})`)
+        // 别用「总时长 60s」的上限：慢源下 20MB 的文件本来就要两分钟，
+        // 到点一掐就从头重下，永远下不完。改成「30 秒没有新数据才算卡死」。
+        // 断点续传：.part 已经有一部分就带 Range 接着下，别每次重来。
+        const have = fs.existsSync(tmp) ? (await fsp.stat(tmp)).size : 0
+        const ctrl = new AbortController()
+        let lastByte = Date.now()
+        let liveBody: BodyInit | undefined
+        const guard = setInterval(() => {
+          if (Date.now() - lastByte > 30_000) {
+            ctrl.abort()
+            ;(liveBody as unknown as { cancel?: () => Promise<void> })?.cancel?.().catch(() => undefined)
           }
+        }, 2_000)
+        try {
+          const res = await fetch(url, {
+            headers: {
+              'User-Agent': RGL_UA,
+              Connection: 'keep-alive',
+              ...(have > 0 ? { Range: `bytes=${have}-` } : {})
+            },
+            signal: ctrl.signal
+          })
+          if (isMirrorBadStatus(res.status) && isMirrorTarget) penalizeMirror()
+          if (res.status === 416 && have > 0) {
+            // 已经下满了，直接进入校验
+          } else if (!res.ok || !res.body) {
+            throw new Error(`HTTP ${res.status}`)
+          } else {
+            liveBody = res.body as unknown as BodyInit
+            const expected = Number(res.headers.get('content-length') ?? 0) + (res.status === 206 ? have : 0)
+            const ticker = new Transform({
+              transform(chunk: Buffer, _e, cb) {
+                lastByte = Date.now()
+                cb(null, chunk)
+              }
+            })
+            await pipeline(
+              Readable.fromWeb(res.body as any),
+              ticker,
+              fs.createWriteStream(tmp, { flags: res.status === 206 ? 'a' : 'w' })
+            )
+            // 连接中途断开时 pipeline 不一定报错，用实际大小兜底，避免留下半截 jar
+            const actualSize = (await fsp.stat(tmp)).size
+            // 记录这条源的实测速度：镜像「能连但不给数据」时靠它自动让位给官方
+            noteSourceOk(url, actualSize - have, Date.now() - startedAt)
+            if (expected && actualSize !== expected) {
+              throw new Error(`文件不完整 (${actualSize}/${expected} 字节)`)
+            }
+          }
+          if (item.size && (await fsp.stat(tmp)).size !== item.size) {
+            throw new Error(`大小不符 (期望 ${item.size}, 实际 ${(await fsp.stat(tmp)).size})`)
+          }
+          if (item.sha1) {
+            const actual = await sha1File(tmp)
+            if (actual !== item.sha1) {
+              await fsp.rm(tmp, { force: true })
+              throw new Error(`校验失败 (期望 ${item.sha1}, 实际 ${actual})`)
+            }
+          }
+          await fsp.rename(tmp, item.dest)
+          return
+        } finally {
+          clearInterval(guard)
         }
-        await fsp.rename(tmp, item.dest)
-        return
       } catch (e) {
         lastErr = e
         noteSourceFail(url)
@@ -328,7 +405,7 @@ export class Downloader {
         if (isMirrorTarget && /aborted|timeout|fetch failed|ECONN|ETIMEDOUT|HTTP 503/i.test(String(e))) {
           penalizeMirror()
         }
-        await fsp.rm(`${item.dest}.part`, { force: true }).catch(() => undefined)
+        // 保留 .part：下一轮换源或重试时可以带 Range 续传，别每次从 0 开始
         await new Promise((r) => setTimeout(r, 400 * (attempt + 1) + Math.random() * 300))
       }
     }
@@ -393,40 +470,66 @@ setInterval(() => {
 
 const UA = RGL_UA
 
-/** 用 Range 探测服务器是否支持分段，并拿到真实大小 */
+/** 用 Range 探测服务器是否支持分段，并拿到真实大小（顺带测一小段速度） */
 async function probeRanges(url: string): Promise<{ total: number; ranged: boolean }> {
+  const t0 = Date.now()
   try {
     const res = await fetch(url, {
-      headers: { Range: 'bytes=0-0', 'User-Agent': UA, 'Accept-Encoding': 'identity' },
+      headers: { Range: 'bytes=0-524287', 'User-Agent': UA, 'Accept-Encoding': 'identity' },
       signal: AbortSignal.timeout(20_000)
     })
     const cr = res.headers.get('content-range') ?? ''
     const len = Number(res.headers.get('content-length') ?? 0)
+    if (res.status === 206) {
+      let bodyBytes = 0
+      try {
+        // arrayBuffer() 本身没有超时：源把响应头发回来后就不给数据时，
+        // 这里会一直等下去（实测能把整个安装卡死）。用读超时兜住。
+        const buf = Buffer.from(
+          await Promise.race([
+            res.arrayBuffer(),
+            new Promise<never>((_, rej) => setTimeout(() => rej(new Error('probe timeout')), 12_000))
+          ])
+        )
+        bodyBytes = buf.length
+      } catch {
+        /* ignore */
+      }
+      if (bodyBytes > 0) noteSourceOk(url, bodyBytes, Math.max(1, Date.now() - t0))
+      else {
+        try {
+          await res.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        noteSourceFail(url)
+      }
+      const m = /bytes \d+-\d+\/(\d+)/i.exec(cr)
+      if (m) return { total: Number(m[1]), ranged: true }
+      if (len > 0) return { total: len, ranged: true }
+      return { total: 0, ranged: true }
+    }
     try {
       await res.body?.cancel()
     } catch {
       /* ignore */
     }
-    if (res.status === 206) {
-      const m = /bytes 0-0\/(\d+)/i.exec(cr)
-      if (m) return { total: Number(m[1]), ranged: true }
-      if (len > 0) return { total: len, ranged: true }
-    }
+    noteSourceFail(url)
     if (res.ok && len > 0) return { total: len, ranged: false }
   } catch {
-    /* ignore */
+    noteSourceFail(url)
   }
   return { total: 0, ranged: false }
 }
 
 /**
- * 多线程分段下载：把文件切成若干段各开一条连接，最后合并。
- * 国内直连 Mojang/piston 经常被压到几十 KB/s，单连接下一个 8MB 的映射文件要几十分钟；
- * 分段后同一网络能跑满十几倍（实测 27KB/s → 1.7MB/s）。
+ * 多通道分段下载：把文件切成若干段，同时从「不同的镜像」各开连接拉一部分，
+ * 最后合并并校验（大小 + SHA-1 + zip 完整性）。某段所在的镜像失败/限流时，
+ * 这一段会换另一个镜像重下；全部镜像都不行时，官方源兜底。
  * 服务器不支持 Range 或文件太小时返回 false，交给调用方走单线程逻辑。
  */
 export async function downloadMultiPart(
-  url: string,
+  urls: string | string[],
   dest: string,
   opts: {
     threads?: number
@@ -437,10 +540,40 @@ export async function downloadMultiPart(
     minSize?: number
   } = {}
 ): Promise<boolean> {
-  const probe = await probeRanges(url)
+  const input = [...new Set((Array.isArray(urls) ? urls : [urls]).filter(Boolean))]
+  if (!input.length) return false
+  // 探测各源是否支持 Range、真实大小分别是多少
+  const probes = await Promise.all(
+    input.map(async (u) => ({ url: u, ...(await probeRanges(u)) }))
+  )
+  const usable = probes.filter((p) => p.ranged && p.total > 0)
+  if (!usable.length) return false
+  // 大小以「和期望值一致」的源为准，其次取多数派，避免某个镜像给错长度
+  let total = opts.expectedSize && usable.some((p) => p.total === opts.expectedSize) ? opts.expectedSize : 0
+  if (!total) {
+    const counts = new Map<number, number>()
+    for (const p of usable) counts.set(p.total, (counts.get(p.total) ?? 0) + 1)
+    total = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0]
+  }
   const minSize = opts.minSize ?? 4 * 1024 * 1024
-  if (!probe.ranged || probe.total < minSize) return false
-  const total = probe.total
+  if (!total || total < minSize) return false
+
+  // 通道：按实测速度排序，最多 3 个不同镜像同时干活（同一主机只留一个地址）
+  const byHost = new Map<string, string>()
+  for (const p of usable) {
+    const host = (() => {
+      try {
+        return new URL(p.url).host
+      } catch {
+        return p.url
+      }
+    })()
+    if (!byHost.has(host)) byHost.set(host, p.url)
+  }
+  const channels = [...byHost.values()]
+    .sort((a, b) => sourceSpeed(b) - sourceSpeed(a))
+    .slice(0, 3)
+
   const threads = Math.max(
     1,
     Math.min(opts.threads ?? 8, multiPartCap(), Math.ceil(total / (512 * 1024)))
@@ -452,6 +585,8 @@ export async function downloadMultiPart(
   await fsp.mkdir(dir, { recursive: true })
   const chunk = Math.ceil(total / threads)
   const have = new Array<number>(threads).fill(0)
+  // 同一文件内共享的镜像失败计数：某个镜像在某一段上挂了，其他段就把它排到最后
+  const chanFails = new Map<string, number>()
   let lastEmit = 0
   const emit = (): void => {
     const now = Date.now()
@@ -472,21 +607,28 @@ export async function downloadMultiPart(
     }
     have[i] = Math.min(done, len)
     if (done === len) return
+    // 这一段优先用「按序号错开」的通道，失败/限流了依次换下一个镜像，最后才是官方源
+    const rotated = Array.from({ length: channels.length }, (_, k) => channels[(i + k) % channels.length])
     let lastErr: unknown
-    for (let attempt = 0; attempt < 5; attempt++) {
+    let lastByteAt = Date.now()
+    // 分段文件是落盘的，每轮换源都从已下到的位置续传，所以多轮下来会收敛；
+    // 一轮全失败就放弃的话，一个 20MB 的文件能把整个安装卡死
+    for (let round = 0; round < 4 && done < len; round++) {
+      const order = [...rotated].sort((a, b) => (chanFails.get(a) ?? 0) - (chanFails.get(b) ?? 0))
+      for (const url of order) {
+        if (done >= len) break
       const ctrl = new AbortController()
       let stallTimer: NodeJS.Timeout | undefined
       const armStall = (): void => {
         if (stallTimer) clearTimeout(stallTimer)
-        stallTimer = setTimeout(() => ctrl.abort(), 30_000)
+        stallTimer = setTimeout(() => ctrl.abort(), 8_000)
       }
-      let partAt = 0
-      let partBytes = 0
-      let limitedTries = 0
+      const partAt = Date.now()
+      const partBytes = done
+      let ws: ReturnType<typeof fs.createWriteStream> | undefined
+      let watchdog: NodeJS.Timeout | undefined
       try {
         armStall()
-        partAt = Date.now()
-        partBytes = done
         const res = await fetch(url, {
           headers: {
             Range: `bytes=${start + done}-${end}`,
@@ -498,22 +640,34 @@ export async function downloadMultiPart(
         if (res.status === 416 && done >= len) return
         if (res.status === 416) throw new Error('Range 被拒绝')
         if (res.status === 429) throw new Error('HTTP 429')
-        if (isMirrorBadStatus(res.status)) penalizeMirror()
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
         const counter = new Transform({
           transform(c: Buffer, _e, cb) {
             done += c.length
             have[i] = Math.min(done, len)
+            lastByteAt = Date.now()
             armStall()
             emit()
             cb(null, c)
           }
         })
-        await pipeline(
-          Readable.fromWeb(res.body as any),
-          counter,
-          fs.createWriteStream(file, { flags: 'a' })
-        )
+        ws = fs.createWriteStream(file, { flags: 'a' })
+        // 光靠 abort 不保险：有的服务器连上后既不发数据也不断开，pipeline 会一直等。
+        // 这里再加一道看门狗，超过 20 秒没有新数据就主动掐掉重连。
+        const stalled = new Promise<never>((_, rej) => {
+          watchdog = setInterval(() => {
+            if (Date.now() - lastByteAt > 12_000) {
+              ctrl.abort()
+              res.body?.cancel().catch(() => undefined)
+              ws?.destroy()
+              rej(new Error('分段超时'))
+            }
+          }, 2_000)
+        })
+        await Promise.race([
+          pipeline(Readable.fromWeb(res.body as any), counter, ws),
+          stalled
+        ])
         if (done === len) {
           noteSourceOk(url, Math.max(0, done - partBytes), Math.max(1, Date.now() - partAt))
           emit()
@@ -523,27 +677,31 @@ export async function downloadMultiPart(
       } catch (e) {
         lastErr = e
         noteSourceFail(url)
-        // 429 说明「同时开的连接太多」：把分段并发降下来，并指数退避，
-        // 否则所有分段一起硬冲，只会一直 429。
-        const limited = /HTTP 429/.test(String(e))
-        if (limited) {
-          slowDown()
-          limitedTries++
-          // 同一个源连续 429 两次就别再耗它了，直接交给上层换源（官方/镜像）
-          if (limitedTries >= 2) throw lastErr
-          await new Promise((r) => setTimeout(r, Math.min(800 * 2 ** attempt, 5000) + Math.random() * 400))
-        } else {
-          await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
-        }
+        chanFails.set(url, (chanFails.get(url) ?? 0) + 1)
+        if (/HTTP 429/.test(String(e))) slowDown()
       } finally {
         if (stallTimer) clearTimeout(stallTimer)
+        if (watchdog) clearInterval(watchdog)
+      }
       }
     }
-    throw lastErr ?? new Error('分段下载失败')
+    if (done >= len) return
+    throw lastErr ?? new Error('分段下载失败（所有镜像都失败）')
   }
 
   try {
-    await Promise.all(Array.from({ length: threads }, (_, i) => onePart(i)))
+    // 兜底总超时：分段里万一有某一段在某个源上「既不报错也不给数据」，
+    // 不能让整个安装卡在这里。超时就放弃分段，交给调用方用单线程+断点续传继续。
+    const budget = Math.max(45_000, (total / 1048576) * 12_000)
+    let timer: NodeJS.Timeout | undefined
+    const guard = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => rej(new Error('分段下载总超时')), budget)
+    })
+    try {
+      await Promise.race([Promise.all(Array.from({ length: threads }, (_, i) => onePart(i))), guard])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
     const merged = `${dest}.mp-build`
     await fsp.rm(merged, { force: true }).catch(() => undefined)
     for (let i = 0; i < threads; i++) {
@@ -616,23 +774,22 @@ export async function downloadFile(
   }
 
   let lastErr: unknown
-  // 大文件优先分段下载：单连接被限速时能快十倍以上；不支持 Range 或失败再回退单线程
+  // 大文件优先多通道分段下载（多镜像并行 + 失败换源 + 校验）；不支持 Range 再回退单线程
   if (process.env.RGL_NO_MULTIPART !== '1') {
-    for (const target of urls) {
-      try {
-        const ok = await downloadMultiPart(target, dest, {
-          onProgress,
-          expectedSize,
-          expectedSha1,
-          deepZipValidation,
-          // 安装器/模组这类几 MB 的文件也分段，别让它们卡在单连接上
-          minSize: 1.5 * 1024 * 1024,
-          threads: Math.max(4, Math.min(16, downloadConcurrency() / 2))
-        })
-        if (ok) return
-      } catch (e) {
-        log.warn('分段下载失败，回退单线程', target, String(e))
-      }
+    try {
+      const ok = await downloadMultiPart(urls, dest, {
+        onProgress,
+        expectedSize,
+        expectedSha1,
+        deepZipValidation,
+        // 安装器/模组这类几 MB 的文件也分段，别让它们卡在单连接上
+        minSize: 6 * 1024 * 1024,
+        threads: Math.max(4, Math.min(16, downloadConcurrency() / 2))
+      })
+      if (ok) return
+    } catch (e) {
+      lastErr = e
+      log.warn('多通道分段下载失败，回退单线程', dest, String(e))
     }
   }
   const attempts = Math.max(6, urls.length * 2)

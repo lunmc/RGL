@@ -2,16 +2,72 @@ import { store } from '../store'
 import { log } from '../log'
 import { RGL_UA } from './ua'
 
-const MIRROR_HOSTS: [RegExp, string][] = [
-  [/^https?:\/\/launchermeta\.mojang\.com/, 'https://bmclapi2.bangbang93.com'],
-  [/^https?:\/\/piston-meta\.mojang\.com/, 'https://bmclapi2.bangbang93.com'],
-  [/^https?:\/\/launcher\.mojang\.com/, 'https://bmclapi2.bangbang93.com'],
-  [/^https?:\/\/piston-data\.mojang\.com/, 'https://bmclapi2.bangbang93.com'],
-  [/^https?:\/\/libraries\.minecraft\.net/, 'https://bmclapi2.bangbang93.com/maven'],
-  [/^https?:\/\/resources\.download\.minecraft\.net/, 'https://bmclapi2.bangbang93.com/assets'],
-  [/^https?:\/\/maven\.minecraftforge\.net/, 'https://bmclapi2.bangbang93.com/maven'],
-  [/^https?:\/\/files\.minecraftforge\.net/, 'https://bmclapi2.bangbang93.com/maven'],
-  [/^https?:\/\/maven\.fabricmc\.net/, 'https://bmclapi2.bangbang93.com/maven']
+/**
+ * 镜像登记表。三家国内镜像都能映射 Mojang 的下载地址，规则并不完全一样：
+ * - bmclapi：把所有域名换成 bmclapi2.bangbang93.com，资源走 /assets，maven 走 /maven
+ * - hkmc：兼容 BMCLAPI 规则（/assets、/maven）
+ * - fastmcmirror：按「子域名替换」——resources/libraries/launchermeta 各自一个子域
+ * 顺序只是默认优先级，实际用哪个由实测速度决定（见下面 sourceCandidates）。
+ */
+interface MirrorDef {
+  id: string
+  label: string
+  /** 资源对象（assets objects）的基础路径，最后拼 /<hash前两位>/<hash> */
+  assetsBase: string
+  map: (url: string) => string | null
+}
+
+function bmclStyle(id: string, label: string, origin: string): MirrorDef {
+  return {
+    id,
+    label,
+    assetsBase: `${origin}/assets`,
+    map: (url: string) => {
+      const rules: [RegExp, string][] = [
+        [/^https?:\/\/launchermeta\.mojang\.com/, origin],
+        [/^https?:\/\/piston-meta\.mojang\.com/, origin],
+        [/^https?:\/\/launcher\.mojang\.com/, origin],
+        [/^https?:\/\/piston-data\.mojang\.com/, origin],
+        [/^https?:\/\/libraries\.minecraft\.net/, `${origin}/maven`],
+        [/^https?:\/\/resources\.download\.minecraft\.net/, `${origin}/assets`],
+        [/^https?:\/\/maven\.minecraftforge\.net/, `${origin}/maven`],
+        [/^https?:\/\/files\.minecraftforge\.net/, `${origin}/maven`],
+        [/^https?:\/\/maven\.fabricmc\.net/, `${origin}/maven`]
+      ]
+      for (const [re, base] of rules) if (re.test(url)) return url.replace(re, base)
+      return null
+    }
+  }
+}
+
+const fastMc: MirrorDef = {
+  id: 'fastmc',
+  label: 'FastMinecraftMirror',
+  assetsBase: 'https://resources.fastmcmirror.org',
+  map: (url: string) => {
+    const rules: [RegExp, string][] = [
+      [/^https?:\/\/launchermeta\.mojang\.com/, 'https://launchermeta.fastmcmirror.org'],
+      [/^https?:\/\/piston-meta\.mojang\.com/, 'https://launchermeta.fastmcmirror.org'],
+      [/^https?:\/\/launcher\.mojang\.com/, 'https://launcher.fastmcmirror.org'],
+      [/^https?:\/\/piston-data\.mojang\.com/, 'https://launcher.fastmcmirror.org'],
+      [/^https?:\/\/libraries\.minecraft\.net/, 'https://libraries.fastmcmirror.org'],
+      [/^https?:\/\/resources\.download\.minecraft\.net/, 'https://resources.fastmcmirror.org'],
+      [/^https?:\/\/maven\.minecraftforge\.net/, 'https://forge.fastmcmirror.org'],
+      [/^https?:\/\/files\.minecraftforge\.net/, 'https://forge.fastmcmirror.org'],
+      [/^https?:\/\/maven\.fabricmc\.net/, 'https://fabric.fastmcmirror.org']
+    ]
+    for (const [re, base] of rules) if (re.test(url)) return url.replace(re, base)
+    if (/^https?:\/\/maven\.neoforged\.net\//.test(url)) {
+      return url.replace(/^https?:\/\/maven\.neoforged\.net\/(?:releases\/|snapshots\/)?/, 'https://forge.fastmcmirror.org/')
+    }
+    return null
+  }
+}
+
+export const MIRRORS: MirrorDef[] = [
+  bmclStyle('bmclapi', 'BMCLAPI', 'https://bmclapi2.bangbang93.com'),
+  bmclStyle('hkmc', 'HKMC', 'https://mirror.hkmc.online'),
+  fastMc
 ]
 
 /** NeoForge 的官方 maven 多一段 /releases/，镜像（/maven/<group>/...）没有这一段，单独处理 */
@@ -49,19 +105,22 @@ export function isMirrorBadStatus(status: number): boolean {
 }
 
 /** 纯映射：把官方地址换成镜像地址（不看设置、不看冷却） */
-function mirrorOf(url: string): string | null {
-  if (/^https?:\/\/maven\.neoforged\.net\//.test(url)) return mirrorNeoForged(url)
-  for (const [re, base] of MIRROR_HOSTS) {
-    if (re.test(url)) return url.replace(re, base)
+/** 纯映射：把官方地址换成各镜像地址（不看设置、不看冷却） */
+function mirrorUrls(url: string): string[] {
+  if (/^https?:\/\/maven\.neoforged\.net\//.test(url)) return [mirrorNeoForged(url)]
+  const out: string[] = []
+  for (const m of MIRRORS) {
+    const u = m.map(url)
+    if (u && u !== url && !out.includes(u)) out.push(u)
   }
-  return null
+  return out
 }
 
-/** 根据设置把官方地址替换为镜像地址 */
+/** 根据设置把官方地址替换为镜像地址（单地址场景：读元数据等） */
 export function mirrorUrl(url: string): string {
   if (store.settings.downloadSource !== 'bmclapi') return url
   if (mirrorCooling()) return url
-  return mirrorOf(url) ?? url
+  return mirrorUrls(url)[0] ?? url
 }
 
 /**
@@ -107,7 +166,8 @@ export function sourceSpeed(url: string): number {
 }
 
 /** 越大越好；没测过的源记 0，保持默认顺序 */
-function rank(url: string): number {  const h = health.get(hostOf(url))
+function rank(url: string): number {
+  const h = health.get(hostOf(url))
   if (!h) return 0
   const stale = Date.now() - h.okAt > 120_000
   const speed = stale && h.fails > 0 ? h.speed / 4 : h.speed
@@ -115,21 +175,37 @@ function rank(url: string): number {  const h = health.get(hostOf(url))
 }
 
 /**
- * 一条地址的候选源（镜像 + 官方）。
- * 冷却期只是把官方源排到前面，绝不把镜像从候选里删掉——maven.minecraftforge.net、
- * maven.neoforged.net 在国内经常整段连不上，只剩官方源等于必然失败（安装器下载失败就是这么来的）。
+ * 一条地址的全部候选源：各镜像 + 官方兜底，按实测速度从快到慢排。
+ * 官方永远留在最后当兜底——maven.minecraftforge.net、maven.neoforged.net
+ * 在国内经常整段连不上，只剩镜像等于必然失败。
  */
 export function sourceCandidates(url: string): string[] {
   if (store.settings.downloadSource !== 'bmclapi') return [url]
-  const mirrored = mirrorOf(url)
-  if (!mirrored || mirrored === url) return [url]
-  const list = mirrorCooling() ? [url, mirrored] : [mirrored, url]
-  const [a, b] = list
-  // 两边都测过、且快的那个明显更快时换序；没测过（0）保持默认顺序
-  const ra = rank(a)
-  const rb = rank(b)
-  if (rb - ra > 64 * 1024) return [b, a]
+  const list = [...mirrorUrls(url), url]
+  if (list.length <= 1) return list
   return list
+    .map((u, i) => ({ u, i, r: rank(u) }))
+    .sort((a, b) => b.r - a.r || a.i - b.i)
+    .map((x) => x.u)
+}
+
+/**
+ * 批量下载用的「分摊表」：单机跑满一个源大约只有 1MB/s 上下，
+ * 所以小文件要按实测速度比例分摊到多个源上同时拉，而不是全挤最快那个。
+ * 连续失败（fails >= 3）的源先踢出去，别让 1/4 的文件耗在死源上。
+ */
+export function spreadCandidates(url: string): string[] {
+  const all = sourceCandidates(url)
+  if (all.length <= 1) return all
+  const healthy = all.filter((u) => (health.get(hostOf(u))?.fails ?? 0) < 6)
+  return healthy.length ? healthy : all
+}
+
+/** 按实测速度给一个「权重」（1~8），没测过的给 2，避免死源也占满份额 */
+export function candidateWeight(url: string): number {
+  const s = sourceSpeed(url)
+  if (s <= 0) return 2
+  return Math.max(1, Math.min(8, Math.round(s / (128 * 1024))))
 }
 
 export const API = {
@@ -156,7 +232,8 @@ export async function fetchJson<T>(url: string, init?: RequestInit & { retries?:
           headers: {
             'User-Agent': RGL_UA,
             ...(init?.headers ?? {})
-          }
+          },
+          signal: init?.signal ?? AbortSignal.timeout(20_000)
         })
         if (!res.ok) {
           if (src !== url && isMirrorBadStatus(res.status)) penalizeMirror()
@@ -185,7 +262,8 @@ export async function fetchText(url: string, init?: RequestInit): Promise<string
     try {
       const res = await fetch(src, {
         ...init,
-        headers: { 'User-Agent': RGL_UA, ...(init?.headers ?? {}) }
+        headers: { 'User-Agent': RGL_UA, ...(init?.headers ?? {}) },
+        signal: init?.signal ?? AbortSignal.timeout(20_000)
       })
       if (!res.ok) {
         if (src !== url && isMirrorBadStatus(res.status)) penalizeMirror()
