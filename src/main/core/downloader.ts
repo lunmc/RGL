@@ -204,7 +204,14 @@ export class Downloader {
         return
       } catch (e) {
         lastErr = e
-        if (isMirrorTarget && /aborted|timeout|fetch failed|ECONN|ETIMEDOUT|HTTP 429|HTTP 503/i.test(String(e))) {
+        // 429 是限流不是故障：降并发 + 退避，别把镜像熔断掉（否则整批转官方源，官方也会 429）
+        if (/HTTP 429/.test(String(e))) {
+          slowDown()
+          await fsp.rm(`${item.dest}.part`, { force: true }).catch(() => undefined)
+          await new Promise((r) => setTimeout(r, Math.min(1500 * 2 ** attempt, 12_000)))
+          continue
+        }
+        if (isMirrorTarget && /aborted|timeout|fetch failed|ECONN|ETIMEDOUT|HTTP 503/i.test(String(e))) {
           penalizeMirror()
         }
         await fsp.rm(`${item.dest}.part`, { force: true }).catch(() => undefined)
@@ -245,6 +252,29 @@ async function assertZipComplete(file: string): Promise<void> {
   const eocdPos = st.size - tailLen + idx
   if (cdOffset + cdSize > eocdPos) throw new Error('压缩包不完整（中央目录被截断）')
 }
+
+/**
+ * 分段并发上限：Mojang / 镜像都会按 IP 限流（HTTP 429）。
+ * 一旦观测到 429 就把上限减半，后续分段下载自动变慢；一段时间没再限流再慢慢加回来。
+ */
+let multiPartLimit = 10
+let last429At = 0
+
+export function multiPartCap(): number {
+  return multiPartLimit
+}
+
+function slowDown(): void {
+  last429At = Date.now()
+  if (multiPartLimit > 2) {
+    multiPartLimit = Math.max(2, Math.floor(multiPartLimit / 2))
+    log.warn(`下载被限流（429），分段并发降到 ${multiPartLimit}`)
+  }
+}
+
+setInterval(() => {
+  if (multiPartLimit < 10 && Date.now() - last429At > 60_000) multiPartLimit = Math.min(10, multiPartLimit + 1)
+}, 30_000).unref?.()
 
 const UA = RGL_UA
 
@@ -296,7 +326,10 @@ export async function downloadMultiPart(
   const minSize = opts.minSize ?? 4 * 1024 * 1024
   if (!probe.ranged || probe.total < minSize) return false
   const total = probe.total
-  const threads = Math.max(1, Math.min(opts.threads ?? 8, Math.ceil(total / (512 * 1024))))
+  const threads = Math.max(
+    1,
+    Math.min(opts.threads ?? 8, multiPartCap(), Math.ceil(total / (512 * 1024)))
+  )
   if (threads < 2) return false
 
   const dir = `${dest}.mp`
@@ -344,6 +377,7 @@ export async function downloadMultiPart(
         })
         if (res.status === 416 && done >= len) return
         if (res.status === 416) throw new Error('Range 被拒绝')
+        if (res.status === 429) throw new Error('HTTP 429')
         if (isMirrorBadStatus(res.status)) penalizeMirror()
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
         const counter = new Transform({
@@ -367,7 +401,15 @@ export async function downloadMultiPart(
         throw new Error(`分段不完整 (${done}/${len})`)
       } catch (e) {
         lastErr = e
-        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
+        // 429 说明「同时开的连接太多」：把分段并发降下来，并指数退避，
+        // 否则所有分段一起硬冲，只会一直 429。
+        const limited = /HTTP 429/.test(String(e))
+        if (limited) {
+          slowDown()
+          await new Promise((r) => setTimeout(r, Math.min(1500 * 2 ** attempt, 12_000) + Math.random() * 600))
+        } else {
+          await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
+        }
       } finally {
         if (stallTimer) clearTimeout(stallTimer)
       }

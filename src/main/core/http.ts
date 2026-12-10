@@ -33,7 +33,7 @@ export function mirrorCooling(): boolean {
   return Date.now() < mirrorCooldownUntil
 }
 
-export function penalizeMirror(seconds = 600): void {
+export function penalizeMirror(seconds = 90): void {
   const until = Date.now() + seconds * 1000
   if (until > mirrorCooldownUntil) {
     mirrorCooldownUntil = until
@@ -43,7 +43,9 @@ export function penalizeMirror(seconds = 600): void {
 
 /** 哪些状态码代表镜像不可用（而不是文件不存在） */
 export function isMirrorBadStatus(status: number): boolean {
-  return status === 403 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+  // 429 只是「请求太快」，不代表镜像坏了：计入熔断会让整批请求瞬间全压到官方源，
+  // 官方源随后也 429，整次安装就必失败（客户端 jar 下不下来就是这么来的）。
+  return status === 403 || status === 500 || status === 502 || status === 503 || status === 504
 }
 
 /** 纯映射：把官方地址换成镜像地址（不看设置、不看冷却） */
