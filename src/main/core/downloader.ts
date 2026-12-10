@@ -115,6 +115,31 @@ export class Downloader {
             emit(path.basename(item.dest))
             continue
           }
+          // 官方 CDN 会按 IP 限流（429）。这时候直接报错会让整个安装失败，
+          // 退避几秒再单独重试这个文件即可，不需要重来整批。
+          if (/HTTP 429/.test(msg)) {
+            let recovered = false
+            let lastMsg = msg
+            for (let k = 0; k < 3 && !recovered && !this.aborted; k++) {
+              await new Promise((r) => setTimeout(r, 4000 + k * 4000 + Math.random() * 1500))
+              try {
+                await this.fetchOne(item)
+                recovered = true
+              } catch (e2) {
+                lastMsg = String(e2)
+              }
+            }
+            if (recovered) {
+              log.info('限流退避后下载成功', path.basename(item.dest))
+              downloaded++
+              done++
+              bytes += item.size ?? 0
+              emit(path.basename(item.dest))
+              continue
+            }
+            log.error('下载失败（限流重试仍未成功）', item.url, lastMsg)
+            throw new Error(`下载失败: ${path.basename(item.dest)} (${item.url}) - ${lastMsg}`)
+          }
           log.error('下载失败', item.url, msg)
           throw new Error(`下载失败: ${path.basename(item.dest)} (${item.url}) - ${msg}`)
         }
@@ -548,7 +573,9 @@ export async function downloadFile(
       } catch {
         /* ignore */
       }
-      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)))
+      // 429 是限流而不是文件损坏，退避久一点再试，别把它当网络故障猛冲
+      const wait = /HTTP 429/.test(String(e)) ? Math.min(2000 * (attempt + 1), 10_000) : 500 * (attempt + 1)
+      await new Promise((r) => setTimeout(r, wait))
     } finally {
       if (stallTimer) clearTimeout(stallTimer)
     }

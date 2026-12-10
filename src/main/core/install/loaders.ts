@@ -5,6 +5,7 @@ import path from 'node:path'
 import { execFile, spawn } from 'node:child_process'
 import AdmZip from 'adm-zip'
 import { fetchJson, fetchText } from '../http'
+import { RGL_UA } from '../ua'
 import { versionDir, versionJsonPath } from './vanilla'
 import { ensureDir, gamePaths } from '../../paths'
 import { libraryPath } from '../version-json'
@@ -181,19 +182,82 @@ export async function listNeoForgeVersions(gameVersion: string): Promise<string[
   return []
 }
 
-export function forgeInstallerUrl(mc: string, forge: string): string {  return `https://maven.minecraftforge.net/net/minecraftforge/forge/${mc}-${forge}/forge-${mc}-${forge}-installer.jar`
+export function forgeInstallerUrl(mc: string, forge: string): string {
+  return `https://maven.minecraftforge.net/net/minecraftforge/forge/${mc}-${forge}/forge-${mc}-${forge}-installer.jar`
+}
+
+/** 老版本 Forge 的 maven 目录名会多带一次 MC 版本，且写法不统一（-1.8.9 / -1.10.0 …） */
+const forgeMavenCache = new Map<string, string[]>()
+
+/** 拉一次 maven-metadata.xml，拿到 maven 里真实存在的版本串（1.10-12.18.0.2000-1.10.0 这种） */
+async function forgeMavenVersions(): Promise<string[]> {
+  const cached = forgeMavenCache.get('all')
+  if (cached) return cached
+  const sources = [
+    'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml',
+    'https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/maven-metadata.xml'
+  ]
+  for (const url of sources) {
+    try {
+      const xml = await fetchText(url, { signal: AbortSignal.timeout(25_000) })
+      const all = [...String(xml).matchAll(/<version>([^<]+)<\/version>/g)].map((m) => m[1].trim())
+      if (all.length > 50) {
+        forgeMavenCache.set('all', all)
+        return all
+      }
+    } catch (e) {
+      log.warn('读取 Forge maven 版本表失败', url, String(e))
+    }
+  }
+  forgeMavenCache.set('all', [])
+  return []
 }
 
 /**
- * 老版本 Forge 在 maven 里的目录名会多带一次 MC 版本
- * 例：1.8.9-11.15.1.2318-1.8.9/forge-1.8.9-11.15.1.2318-1.8.9-installer.jar
- * 常规路径 404 时再试这个带后缀的
+ * 安装器地址：先按 maven 版本表精确匹配 `<mc>-<forge>` 或 `<mc>-<forge>-<后缀>`，
+ * 匹配不到再退回几种常见拼法。
+ * 老版本（1.6.4 / 1.7.2 / 1.9 / 1.10）目录名带 `-1.7.2`、`-1.9.0`、`-1.10.0` 这类后缀，
+ * 一律硬拼 `-<mc>` 会 404。
  */
-export function forgeInstallerUrls(mc: string, forge: string): string[] {
-  return [
-    forgeInstallerUrl(mc, forge),
-    `https://maven.minecraftforge.net/net/minecraftforge/forge/${mc}-${forge}-${mc}/forge-${mc}-${forge}-${mc}-installer.jar`
+export async function forgeInstallerUrls(mc: string, forge: string): Promise<string[]> {
+  const base = 'https://maven.minecraftforge.net/net/minecraftforge/forge'
+  const want = `${mc}-${forge}`
+  const all = await forgeMavenVersions()
+  const hit = all
+    .filter((v) => v === want || v.startsWith(`${want}-`))
+    .sort((a, b) => a.length - b.length || a.localeCompare(b))
+  const plain = [want, `${want}-${mc}`, `${want}-${mc}.0`, `${want}-mc${mc.replace(/\./g, '')}`]
+  const coords = Array.from(new Set(hit.length ? hit : plain))
+  // 版本表可能拿不到（官方 maven 在国内不稳），所以再实际探一次文件是否存在，
+  // 命中的排前面，其他拼法留作兜底。
+  const okFlags = await Promise.all(coords.map((v) => installerExists(v)))
+  const ordered = [...coords.filter((_, i) => okFlags[i]), ...coords.filter((_, i) => !okFlags[i])]
+  return ordered.map((v) => `${base}/${v}/forge-${v}-installer.jar`)
+}
+
+/** 用 Range 探一下安装器在镜像/官方是否真的存在（老版本目录名写法很乱，只能实测） */
+async function installerExists(coord: string): Promise<boolean> {
+  const urls = [
+    `https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/${coord}/forge-${coord}-installer.jar`,
+    `https://maven.minecraftforge.net/net/minecraftforge/forge/${coord}/forge-${coord}-installer.jar`
   ]
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': RGL_UA, Range: 'bytes=0-0' },
+        signal: AbortSignal.timeout(12_000)
+      })
+      try {
+        await res.body?.cancel()
+      } catch {
+        /* ignore */
+      }
+      if (res.ok || res.status === 206) return true
+    } catch {
+      /* 换下一个源 */
+    }
+  }
+  return false
 }
 
 export function neoforgeInstallerUrl(version: string): string {
@@ -248,8 +312,11 @@ export function readLegacyForgeProfile(jarFile: string): LegacyForgeProfile | nu
   const coord: string | undefined = profile?.install?.path
   const innerJar: string | undefined = profile?.install?.filePath
   const info = profile?.versionInfo
-  if (!coord || !innerJar || !info?.mainClass || !info?.inheritsFrom) return null
-  return { rawId: info.id ?? '', coord: coord.split('@')[0], innerJar, versionInfo: info }
+  if (!coord || !innerJar || !info?.mainClass) return null
+  // 1.6.4 这一代的 versionInfo 里没有 inheritsFrom，用 install.minecraft 补上
+  const base = info.inheritsFrom ?? profile?.install?.minecraft ?? profile?.install?.version
+  if (!base) return null
+  return { rawId: info.id ?? '', coord: coord.split('@')[0], innerJar, versionInfo: { ...info, inheritsFrom: base } }
 }
 
 /** 不跑 java，直接按安装器的 install_profile 生成版本（老 Forge 用） */
@@ -593,6 +660,19 @@ export function detectLoader(json: VersionJson): {
     const libs = (json.libraries ?? []).map((l) => l.name ?? '').join(' ')
     if (/net\.neoforged/.test(libs)) return { loader: 'neoforge' }
     if (/net\.minecraftforge/.test(libs)) return { loader: 'forge' }
+  }
+  // 1.6.4 这一代：--tweakClass cpw.mods.fml.common.launcher.FMLTweaker，
+  // 包名还不是 net.minecraftforge，只能从库里认。
+  const libs = (json.libraries ?? []).map((l) => l.name ?? '')
+  const legacyFml = /FMLTweaker/.test(argsText) || libs.some((n) => /^net\.minecraftforge:/.test(n))
+  if (legacyFml) {
+    const name =
+      libs.find((n) => /^net\.minecraftforge:forge:/.test(n)) ??
+      libs.find((n) => /^net\.minecraftforge:minecraftforge:/.test(n))
+    const raw = name ? name.split(':')[2] ?? '' : ''
+    // 1.7.10-10.13.4.1614-1.7.10 -> 10.13.4.1614
+    const m = /(\d+\.\d+\.\d+\.\d+)/.exec(raw) ?? /(\d+\.\d+\.\d+\.\d+)/.exec(argsText)
+    return { loader: 'forge', loaderVersion: m?.[1] ?? raw }
   }
   if (json.inheritsFrom) return { loader: 'unknown' }
   return { loader: 'vanilla' }

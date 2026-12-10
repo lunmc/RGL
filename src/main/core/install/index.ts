@@ -204,7 +204,9 @@ export async function installLoader(
   ensureDir(cacheDir)
   const full = loader === 'forge' ? `${mcVersion}-${loaderVersion}` : loaderVersion
   const urls =
-    loader === 'forge' ? forgeInstallerUrls(mcVersion, loaderVersion) : [neoforgeInstallerUrl(loaderVersion)]
+    loader === 'forge'
+      ? await forgeInstallerUrls(mcVersion, loaderVersion)
+      : [neoforgeInstallerUrl(loaderVersion)]
   const jar = path.join(cacheDir, `${loader}-${full}-installer.jar`)
   // 先验缓存：镜像偶尔会给出同样大小但内容损坏的安装器，java 会直接报 Invalid or corrupt jarfile
   if (fs.existsSync(jar)) {
