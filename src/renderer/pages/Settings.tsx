@@ -290,7 +290,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.15'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.16'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"

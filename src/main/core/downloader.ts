@@ -472,8 +472,10 @@ export class Downloader {
     const urls = candidates()
     let lastErr: unknown
     // 单个文件的总时限：某些源会对个别文件一直返错/挂住，不能让它们无限重试把整批拖死。
-    // 超时就放弃这一项（资源类文件缺失不影响启动，安装结束会提示补全）。
-    const deadline = Date.now() + 150_000
+    // 但这个时限要按体积放大——16MB 的音乐在慢源上本来就要几十秒到两分钟，
+    // 统一 150s 会让大文件永远差最后几 MB，最后报「资源少一个」。
+    const sizeMb = (item.size ?? 0) / 1048576
+    const deadline = Date.now() + Math.min(600_000, Math.max(150_000, sizeMb * 22_000))
     for (let attempt = 0; attempt < 6; attempt++) {
       if (Date.now() > deadline) {
         log.warn('单文件下载超时，先跳过', item.url, String(lastErr ?? ''))
@@ -484,14 +486,18 @@ export class Downloader {
       const isMirrorTarget = url !== item.url
       const tmp = `${item.dest}.part`
       try {
-        // 客户端 jar、java 运行时这类大文件走分段下载，避免单连接被限速；
-        // 分段会同时用多个镜像，单段失败自动换源，最后统一校验
-        // 只有压缩包（客户端 jar、安装器、库）才走分段：这些文件大、源支持 Range。
-        // 音频这类资源走单线程 + 断点续传更稳（分段在慢源上容易反复超时，反而更慢）。
-        if ((item.size ?? 0) >= 8 * 1024 * 1024 && /\.(jar|zip|mrpack)$/i.test(item.dest)) {
+        // 客户端 jar、安装器、库这类大文件走分段下载，避免单连接被限速；
+        // 分段会同时用多个镜像，单段失败自动换源，最后统一校验。
+        // 大体积音频（16MB 的背景音乐）同样吃单连接限速，也让它分段；
+        // 小文件仍走单线程 + 断点续传（分段在慢源上反复重连反而更慢）。
+        const bigAudio = (item.size ?? 0) >= 10 * 1024 * 1024 && !item.dest.endsWith('.part')
+        if (
+          ((item.size ?? 0) >= 8 * 1024 * 1024 && /\.(jar|zip|mrpack)$/i.test(item.dest)) ||
+          bigAudio
+        ) {
           const ok = await downloadMultiPart(list, item.dest, {
             threads: (item.size ?? 0) >= 8 * 1024 * 1024 ? 10 : 6,
-            minSize: 8 * 1024 * 1024,
+            minSize: bigAudio ? 10 * 1024 * 1024 : 8 * 1024 * 1024,
             expectedSize: item.size,
             expectedSha1: item.sha1,
             label: item.label,
