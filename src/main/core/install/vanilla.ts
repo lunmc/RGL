@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import { API, fetchJson, mirrorUrl } from '../http'
-import { Downloader, DownloadItem } from '../downloader'
+import { Downloader, DownloadItem, downloadConcurrency } from '../downloader'
 import { ensureDir, gamePaths } from '../../paths'
 import {
   Artifact,
@@ -247,7 +247,7 @@ export async function ensureLibraries(
   }
   if (!items.length) return 0
   const dl = new Downloader({
-    concurrency: 8,
+    concurrency: downloadConcurrency(),
     onProgress: (p) => onProgress?.(p.done, p.total)
   })
   await dl.run(items)

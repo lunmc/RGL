@@ -9,7 +9,7 @@ import { RGL_UA } from '../ua'
 import { versionDir, versionJsonPath } from './vanilla'
 import { ensureDir, gamePaths } from '../../paths'
 import { libraryPath } from '../version-json'
-import { Downloader, downloadFile, downloadMultiPart } from '../downloader'
+import { Downloader, downloadConcurrency, downloadFile, downloadMultiPart } from '../downloader'
 import { pickJava } from '../java'
 import { log } from '../../log'
 import type { VersionJson } from '../version-json'
@@ -416,7 +416,7 @@ export async function prefetchInstallerLibraries(
   if (!list.length) return { total: 0, downloaded: 0 }
   let downloaded = 0
   const dl = new Downloader({
-    concurrency: 12,
+    concurrency: downloadConcurrency(),
     onProgress: (p) => {
       downloaded = p.done
       onProgress?.(p.done, p.total, p.current)

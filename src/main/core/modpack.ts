@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
-import { Downloader, downloadFile, sha1File } from './downloader'
+import { Downloader, downloadConcurrency, downloadFile, fmtSpeed, sha1File } from './downloader'
 import { ensureDir, gamePaths, launcherDataDirSafe } from '../paths'
 import { installLoader } from './install'
 import { cfFileUrls, getCfFilesByIds, getCfProject, type CfExactFile } from './curseforge'
@@ -112,9 +112,12 @@ export async function installMrpack(
     })
 
   const dl = new Downloader({
-    concurrency: 12,
+    concurrency: downloadConcurrency(),
     onProgress: (p) =>
-      onProgress({ progress: 0.45 + (p.done / Math.max(p.total, 1)) * 0.4, message: `下载 ${p.current}` })
+      onProgress({
+        progress: 0.45 + (p.done / Math.max(p.total, 1)) * 0.4,
+        message: `下载 ${p.current}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`
+      })
   })
   await dl.run(items)
 

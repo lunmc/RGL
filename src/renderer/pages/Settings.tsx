@@ -219,12 +219,13 @@ export function SettingsPage() {
               <option value="official">Mojang 官方源</option>
             </select>
           </Field>
-          <Field label={`下载并发数：${settings.concurrency}`}>
+          <Field label={`下载并发数：${settings.concurrency}（越高越快，被限流时会自动降）`}>
             <input
               data-focusable="true"
               type="range"
-              min={1}
-              max={64}
+              min={4}
+              max={128}
+              step={4}
               value={settings.concurrency}
               onChange={(e) => patch({ concurrency: Number(e.target.value) })}
               style={{ width: '100%', accentColor: '#4ade80' }}

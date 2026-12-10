@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { Artifact, Library, VersionJson } from '../version-json'
-import { Downloader, downloadFile } from '../downloader'
+import { Downloader, downloadConcurrency, downloadFile } from '../downloader'
 import { fetchJson } from '../http'
 import { ensureDir, gamePaths } from '../../paths'
 import { log } from '../../log'
@@ -275,7 +275,7 @@ export async function installLabyMod(
     if (assetItems.length) {
       onProgress({ progress: 0.67, message: `下载资源文件（${assetItems.length}）` })
       const dl = new Downloader({
-        concurrency: 16,
+        concurrency: downloadConcurrency(),
         onProgress: (p) =>
           onProgress({
             progress: 0.67 + (p.done / Math.max(p.total, 1)) * 0.32,

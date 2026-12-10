@@ -6,7 +6,7 @@ import AdmZip from 'adm-zip'
 import { ensureDir, gamePaths, launcherDataDirSafe } from '../paths'
 import { store } from '../store'
 import { log } from '../log'
-import { Downloader } from './downloader'
+import { Downloader, downloadConcurrency } from './downloader'
 import { fetchJson } from './http'
 import { installLoader, installVanilla, type Progress } from './install'
 import type { LoaderType } from './install/loaders'
@@ -524,7 +524,7 @@ async function downloadAtlMods(tmp: string, instanceDirPath: string, onProgress:
   if (!items.length) return
   onProgress({ progress: 0.68, message: `下载 ATLauncher 模组 ${items.length} 个` })
   const dl = new Downloader({
-    concurrency: 8,
+    concurrency: downloadConcurrency(),
     onProgress: (p) => onProgress({ progress: 0.68, message: `下载模组 ${p.done}/${p.total}` })
   })
   await dl.run(items.map((i) => ({ ...i, optional: true })))

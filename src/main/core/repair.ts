@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { ensureDir, gamePaths, instanceDir } from '../paths'
 import { log } from '../log'
-import { downloadFile, Downloader } from './downloader'
+import { downloadConcurrency, downloadFile, Downloader } from './downloader'
 import { installLoader, installVanilla } from './install'
 import { ensureLibraries, loadInstalledVersionJson, planAssets } from './install/vanilla'
 import { createInstanceVersion } from './instance'
@@ -174,7 +174,7 @@ export async function ensureInstanceEnvironment(
           if (items.length) {
             onProgress(`补下资源文件（${items.length} 个）`, 0.2)
             const dl = new Downloader({
-              concurrency: 16,
+              concurrency: downloadConcurrency(),
               onProgress: (p) => onProgress(`资源 ${p.done}/${p.total}`, p.done / Math.max(p.total, 1))
             })
             await dl.run(items)

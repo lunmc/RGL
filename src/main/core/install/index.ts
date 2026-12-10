@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import AdmZip from 'adm-zip'
 import type { InstalledVersion } from '../../../shared/types'
-import { Downloader, downloadFile, sha1File } from '../downloader'
+import { Downloader, downloadConcurrency, downloadFile, fmtSpeed, sha1File } from '../downloader'
 import { fetchText } from '../http'
 import { flattenAfterInstall } from '../flatten'
 import { contentDirFor } from '../instance'
@@ -127,11 +127,11 @@ export async function installVanilla(
 
   onProgress({ progress: 0.06, message: '下载客户端与依赖库' })
   const dl = new Downloader({
-    concurrency: 16,
+    concurrency: downloadConcurrency(),
     onProgress: (p) =>
       onProgress({
         progress: 0.06 + (p.done / Math.max(p.total, 1)) * 0.5,
-        message: `下载 ${p.current}`,
+        message: `下载 ${p.current}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`,
         current: p.done,
         total: p.total
       })
@@ -143,12 +143,13 @@ export async function installVanilla(
   let assetFailed = 0
   if (assetItems.length) {
     onProgress({ progress: 0.58, message: `下载资源文件 (${assetItems.length})` })
+    // 资源都是几十 KB 的小文件，瓶颈在往返延迟：连接开得多才快（HMCL 也是几十路）
     const assetDl = new Downloader({
-      concurrency: 16,
+      concurrency: downloadConcurrency(),
       onProgress: (p) =>
         onProgress({
           progress: 0.58 + (p.done / Math.max(p.total, 1)) * 0.38,
-          message: `资源 ${p.done}/${p.total}`,
+          message: `资源 ${p.done}/${p.total}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`,
           current: p.done,
           total: p.total
         })
