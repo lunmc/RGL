@@ -46,6 +46,7 @@ import {
   resolveInstalledId,
   runInstaller
 } from './loaders'
+import { installForgeJarMod } from './forge-jarmod'
 import { log } from '../../log'
 import { resolveMcVersion } from '../mc-version'
 import { installOptifine, installOptifineMod } from './optifine'
@@ -197,6 +198,18 @@ export async function installLoader(
     await flattenAfterInstall(gameDir, result.versionId)
     onProgress({ progress: 1, message: '安装完成' })
     return { versionId: result.versionId }
+  }
+
+  // 1.5.2 及更早：Forge 只发布 universal 文件（1.4.x 连安装器都没有），
+  // 必须把类合并进客户端 jar，没有可执行的安装器。
+  const [mcMajor, mcMinor] = mcVersion.split('.').map((x) => Number(x))
+  if (loader === 'forge' && mcMajor === 1 && mcMinor <= 5) {
+    onProgress({ progress: 0.78, message: '老版 Forge：合并进客户端 jar' })
+    const id = await installForgeJarMod(gameDir, mcVersion, loaderVersion, onProgress)
+    onProgress({ progress: 0.99, message: '整理为单文件夹实例' })
+    await flattenAfterInstall(gameDir, id)
+    onProgress({ progress: 1, message: '安装完成' })
+    return { versionId: id }
   }
 
   // Forge / NeoForge

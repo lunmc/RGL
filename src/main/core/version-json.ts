@@ -58,6 +58,8 @@ export interface VersionJson {
   /** 加载器自行附加 */
   __loader?: string
   __loaderVersion?: string
+  /** 1.5.2 及更早的 Forge：类已合并进客户端 jar（jar mod） */
+  __forgeJarMod?: string
   __jar?: string
   /** 摊平后保留的 MC 版本号（inheritsFrom 被删掉了，靠它认版本） */
   __mc?: string

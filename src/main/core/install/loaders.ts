@@ -219,15 +219,19 @@ async function forgeMavenVersions(): Promise<string[]> {
  * 老版本（1.6.4 / 1.7.2 / 1.9 / 1.10）目录名带 `-1.7.2`、`-1.9.0`、`-1.10.0` 这类后缀，
  * 一律硬拼 `-<mc>` 会 404。
  */
-export async function forgeInstallerUrls(mc: string, forge: string): Promise<string[]> {
-  const base = 'https://maven.minecraftforge.net/net/minecraftforge/forge'
+export async function forgeCoords(mc: string, forge: string): Promise<string[]> {
   const want = `${mc}-${forge}`
   const all = await forgeMavenVersions()
   const hit = all
     .filter((v) => v === want || v.startsWith(`${want}-`))
     .sort((a, b) => a.length - b.length || a.localeCompare(b))
   const plain = [want, `${want}-${mc}`, `${want}-${mc}.0`, `${want}-mc${mc.replace(/\./g, '')}`]
-  const coords = Array.from(new Set(hit.length ? hit : plain))
+  return Array.from(new Set(hit.length ? hit : plain))
+}
+
+export async function forgeInstallerUrls(mc: string, forge: string): Promise<string[]> {
+  const base = 'https://maven.minecraftforge.net/net/minecraftforge/forge'
+  const coords = await forgeCoords(mc, forge)
   // 版本表可能拿不到（官方 maven 在国内不稳），所以再实际探一次文件是否存在，
   // 命中的排前面，其他拼法留作兜底。
   const okFlags = await Promise.all(coords.map((v) => installerExists(v)))
@@ -236,7 +240,7 @@ export async function forgeInstallerUrls(mc: string, forge: string): Promise<str
 }
 
 /** 用 Range 探一下安装器在镜像/官方是否真的存在（老版本目录名写法很乱，只能实测） */
-async function installerExists(coord: string): Promise<boolean> {
+export async function installerExists(coord: string): Promise<boolean> {
   const urls = [
     `https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/${coord}/forge-${coord}-installer.jar`,
     `https://maven.minecraftforge.net/net/minecraftforge/forge/${coord}/forge-${coord}-installer.jar`
@@ -621,6 +625,10 @@ export function detectLoader(json: VersionJson): {
   loaderVersion?: string
 } {
   const main = json.mainClass ?? ''
+  if (json.__forgeJarMod) {
+    const m = /-forge-(.+)$/.exec(json.id ?? '')
+    return { loader: 'forge', loaderVersion: m?.[1] ?? String(json.__forgeJarMod) }
+  }
   if (json.__loader === 'labymod') return { loader: 'labymod', loaderVersion: json.__loaderVersion }
   if (json.__loader) return { loader: json.__loader as LoaderType, loaderVersion: json.__loaderVersion }
   // LabyMod 的实例 id 形如 LabyMod-50.7-26.3
