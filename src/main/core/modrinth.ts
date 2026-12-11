@@ -1,7 +1,7 @@
 import path from 'node:path'
-import type { ModSearchResult, ModVersionInfo } from '../../shared/types'
+import type { ActiveDownload, ModSearchResult, ModVersionInfo } from '../../shared/types'
 import { fetchJson } from './http'
-import { downloadFile } from './downloader'
+import { Downloader, downloadConcurrency, downloadFile, type DownloadItem } from './downloader'
 import { log } from '../log'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -116,6 +116,7 @@ export async function listProjectVersions(
       downloadUrl: file?.url ?? '',
       fileName: file?.filename ?? '',
       fileSize: file?.size ?? 0,
+      sha1: file?.hashes?.sha1,
       versionType: v.version_type,
       dependencies: (v.dependencies ?? []).map((d) => ({
         projectId: d.project_id,
@@ -128,8 +129,16 @@ export async function listProjectVersions(
 export async function downloadVersionTo(version: ModVersionInfo, destDir: string): Promise<string> {
   await fsp.mkdir(destDir, { recursive: true })
   const dest = path.join(destDir, version.fileName)
-  if (fs.existsSync(dest) && fs.statSync(dest).size === version.fileSize) return dest
-  await downloadFile(version.downloadUrl, dest)
+  if (fs.existsSync(dest) && (!version.fileSize || fs.statSync(dest).size === version.fileSize)) return dest
+  // 带上体积和 sha1：大一点的模组（光影、资源包型模组）才能走多通道分段 + 合并校验
+  await downloadFile(
+    version.downloadUrl,
+    dest,
+    undefined,
+    version.fileSize || undefined,
+    false,
+    version.sha1
+  )
   return dest
 }
 
@@ -170,6 +179,7 @@ async function latestVersionFor(
     downloadUrl: file.url,
     fileName: file.filename,
     fileSize: file.size,
+    sha1: file.hashes?.sha1,
     dependencies: (v.dependencies ?? []).map((d) => ({
       projectId: d.project_id,
       dependencyType: d.dependency_type
@@ -183,6 +193,10 @@ const DEP_TOTAL_LIMIT = 40
 /**
  * 安装模组并递归装上 required 前置（Modrinth 的 dependency_type === 'required'）
  * 已安装过同一文件会跳过；不满足当前 gameVersion/loader 的前置记入 missing。
+ *
+ * 下载分两步：先把「主文件 + 全部前置」的版本解析出来（只有 meta 请求），
+ * 再把这些文件一次性丢给下载器并行拉——以前是一条依赖链串行下、每个文件一个连接，
+ * 装十个模组就要排队十次。
  */
 export async function installWithDependencies(opts: {
   version: ModVersionInfo
@@ -192,42 +206,86 @@ export async function installWithDependencies(opts: {
   /** 主模组的项目 ID，用于避免依赖成环回到自身 */
   rootProjectId?: string
   onProgress?: (message: string) => void
+  /** 下载明细（进度、聚合速度、每条连接的源） */
+  onDownload?: (p: {
+    done: number
+    total: number
+    current?: string
+    speed?: number
+    active?: ActiveDownload[]
+  }) => void
 }): Promise<DependencyInstallResult> {
-  const { destDir, gameVersion, loader, onProgress } = opts
-  const installed: string[] = []
+  const { destDir, gameVersion, loader, onProgress, onDownload } = opts
   const missing: { projectId: string; reason: string }[] = []
-  const doneFiles = new Set<string>()
+  const planned: ModVersionInfo[] = []
   const seenProjects = new Set<string>(opts.rootProjectId ? [opts.rootProjectId] : [])
-  let count = 0
+  const seenFiles = new Set<string>()
 
-  const walk = async (version: ModVersionInfo, depth: number): Promise<void> => {
-    if (count >= DEP_TOTAL_LIMIT) return
-    if (version.fileName && doneFiles.has(version.fileName)) return
-    onProgress?.(`下载 ${version.fileName || version.name}`)
-    const file = await downloadVersionTo(version, destDir)
-    if (version.fileName) doneFiles.add(version.fileName)
-    installed.push(path.basename(file))
-    count++
-
-    if (depth >= DEP_DEPTH_LIMIT) return
-    const required = (version.dependencies ?? []).filter((d) => d.dependencyType === 'required' && d.projectId)
+  // 1. 解析依赖树（不下载）
+  const queue: { version: ModVersionInfo; depth: number }[] = [{ version: opts.version, depth: 0 }]
+  while (queue.length) {
+    const { version, depth } = queue.shift()!
+    const key = version.fileName || version.id
+    if (seenFiles.has(key)) continue
+    if (planned.length >= DEP_TOTAL_LIMIT) break
+    seenFiles.add(key)
+    planned.push(version)
+    if (depth >= DEP_DEPTH_LIMIT) continue
+    const required = (version.dependencies ?? []).filter(
+      (d) => d.dependencyType === 'required' && d.projectId
+    )
     for (const dep of required) {
-      if (count >= DEP_TOTAL_LIMIT) return
+      if (planned.length >= DEP_TOTAL_LIMIT) break
       if (seenProjects.has(dep.projectId)) continue
       seenProjects.add(dep.projectId)
       try {
         const next = await latestVersionFor(dep.projectId, gameVersion, loader)
         if (!next) {
-          missing.push({ projectId: dep.projectId, reason: `没有匹配 ${gameVersion ?? '当前版本'} / ${loader ?? '当前加载器'} 的版本` })
+          missing.push({
+            projectId: dep.projectId,
+            reason: `没有匹配 ${gameVersion ?? '当前版本'} / ${loader ?? '当前加载器'} 的版本`
+          })
           continue
         }
-        await walk(next, depth + 1)
+        queue.push({ version: next, depth: depth + 1 })
       } catch (e) {
         missing.push({ projectId: dep.projectId, reason: String(e) })
       }
     }
   }
 
-  await walk(opts.version, 0)
+  // 2. 并行下载：多个文件同时跑，单个文件按体积走多通道分段
+  await fsp.mkdir(destDir, { recursive: true })
+  const items: DownloadItem[] = []
+  const installed: string[] = []
+  for (const v of planned) {
+    if (!v.fileName) continue
+    const dest = path.join(destDir, path.basename(v.fileName))
+    installed.push(path.basename(dest))
+    if (fs.existsSync(dest) && (!v.fileSize || fs.statSync(dest).size === v.fileSize)) continue
+    if (!v.downloadUrl) continue
+    items.push({
+      url: v.downloadUrl,
+      dest,
+      size: v.fileSize || undefined,
+      sha1: v.sha1,
+      label: path.basename(dest)
+    })
+  }
+
+  if (items.length) {
+    onProgress?.(`并行下载 ${items.length} 个模组文件`)
+    const dl = new Downloader({
+      concurrency: downloadConcurrency(),
+      retryFailed: true,
+      onProgress: (p) => {
+        onProgress?.(`下载模组 ${p.done}/${p.total}`)
+        onDownload?.({ done: p.done, total: p.total, current: p.current, speed: p.speed, active: p.active })
+      }
+    })
+    await dl.run(items)
+  }
+
+  log.info(`模组安装：${installed.length} 个文件（新下 ${items.length} 个），缺 ${missing.length} 个前置`)
   return { installed, missing }
 }

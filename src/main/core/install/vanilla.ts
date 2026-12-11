@@ -4,6 +4,7 @@ import path from 'node:path'
 import AdmZip from 'adm-zip'
 import { API, fetchJson, mirrorUrl } from '../http'
 import { Downloader, DownloadItem, downloadConcurrency } from '../downloader'
+import type { ActiveDownload } from '../../../shared/types'
 import { ensureDir, gamePaths } from '../../paths'
 import {
   Artifact,
@@ -232,7 +233,11 @@ export async function materializeLegacyAssets(gameDir: string, assetIndexId: str
 export async function ensureLibraries(
   gameDir: string,
   json: VersionJson,
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (
+    done: number,
+    total: number,
+    extra?: { done?: number; total?: number; speed?: number; active?: ActiveDownload[]; current?: string }
+  ) => void
 ): Promise<number> {
   const gp = gamePaths(gameDir)
   const items: DownloadItem[] = []
@@ -256,7 +261,15 @@ export async function ensureLibraries(
   if (!items.length) return 0
   const dl = new Downloader({
     concurrency: downloadConcurrency(),
-    onProgress: (p) => onProgress?.(p.done, p.total)
+    retryFailed: true,
+    onProgress: (p) =>
+      onProgress?.(p.done, p.total, {
+        done: p.done,
+        total: p.total,
+        speed: p.speed,
+        active: p.active,
+        current: p.current
+      })
   })
   await dl.run(items)
   return items.length

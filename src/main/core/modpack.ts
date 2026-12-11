@@ -10,6 +10,15 @@ import { createInstanceVersion, setIsolated, uniqueInstanceId } from './instance
 import { writeInstanceMeta } from './instance-meta'
 import { flattenAfterInstall } from './flatten'
 import type { LoaderType } from './install/loaders'
+import type { ActiveDownload } from '../../shared/types'
+
+/** 整合包安装进度：除了文字，还要带上聚合速度和「每条连接走的源」，下载面板展开才有的看 */
+type ModpackProgress = (p: {
+  progress: number
+  message: string
+  speed?: number
+  active?: ActiveDownload[]
+}) => void
 import { log } from '../log'
 
 interface MrpackIndex {
@@ -56,7 +65,7 @@ function resolveLoader(deps: Record<string, string>): { loader: LoaderType; vers
 export async function installMrpack(
   gameDir: string,
   archive: string,
-  onProgress: (p: { progress: number; message: string }) => void
+  onProgress: ModpackProgress
 ): Promise<ModpackInstallResult> {
   const tmp = path.join(launcherDataDirSafe(), 'tmp', `mrpack-${Date.now()}`)
   ensureDir(tmp)
@@ -79,7 +88,7 @@ export async function installMrpack(
   if (loader) {
     onProgress({ progress: 0.05, message: `安装 ${loader.loader} ${loader.version}` })
     const r = await installLoader(gameDir, mcVersion, loader.loader, loader.version, (p) =>
-      onProgress({ progress: 0.05 + p.progress * 0.4, message: p.message })
+      onProgress({ progress: 0.05 + p.progress * 0.4, message: p.message, speed: p.speed, active: p.active })
     )
     baseId = r.versionId
   }
@@ -113,10 +122,13 @@ export async function installMrpack(
 
   const dl = new Downloader({
     concurrency: downloadConcurrency(),
+    retryFailed: true,
     onProgress: (p) =>
       onProgress({
         progress: 0.45 + (p.done / Math.max(p.total, 1)) * 0.4,
-        message: `下载 ${p.current}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`
+        message: `下载 ${p.current}${fmtSpeed(p.speed) ? ' · ' + fmtSpeed(p.speed) : ''}`,
+        speed: p.speed,
+        active: p.active
       })
   })
   await dl.run(items)
@@ -156,7 +168,7 @@ export async function installCursePack(
   gameDir: string,
   archive: string,
   curseApiKey: string,
-  onProgress: (p: { progress: number; message: string }) => void
+  onProgress: ModpackProgress
 ): Promise<ModpackInstallResult> {
   const tmp = path.join(launcherDataDirSafe(), 'tmp', `cf-${Date.now()}`)
   ensureDir(tmp)
@@ -181,7 +193,7 @@ export async function installCursePack(
       primaryLoader = { loader: loader as LoaderType, version: ver }
       onProgress({ progress: 0.05, message: `安装 ${loader} ${ver}` })
       const r = await installLoader(gameDir, mcVersion, loader as LoaderType, ver, (p) =>
-        onProgress({ progress: 0.05 + p.progress * 0.4, message: p.message })
+        onProgress({ progress: 0.05 + p.progress * 0.4, message: p.message, speed: p.speed, active: p.active })
       )
       baseId = r.versionId
     }
@@ -307,7 +319,7 @@ export async function installModpack(
   gameDir: string,
   archive: string,
   curseApiKey: string,
-  onProgress: (p: { progress: number; message: string }) => void
+  onProgress: ModpackProgress
 ): Promise<ModpackInstallResult> {
   let zip: AdmZip
   try {

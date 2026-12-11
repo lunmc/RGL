@@ -345,7 +345,7 @@ async function ensureBase(
   if (loader && loaderVersion) {
     onProgress({ progress: 0.06, message: `安装 ${loader} ${loaderVersion}（${mc}）` })
     const r = await installLoader(gameDir, mc, loader, loaderVersion, (p) =>
-      onProgress({ progress: 0.06 + p.progress * 0.5, message: p.message })
+      onProgress({ progress: 0.06 + p.progress * 0.5, message: p.message, speed: p.speed, active: p.active })
     )
     return r.versionId
   }
@@ -354,7 +354,7 @@ async function ensureBase(
   const jarOk = fs.existsSync(path.join(gp.versions, mc, `${mc}.jar`))
   if (!jsonOk || !jarOk) {
     onProgress({ progress: 0.06, message: `安装基础版本 ${mc}` })
-    await installVanilla(gameDir, mc, (p) => onProgress({ progress: 0.06 + p.progress * 0.5, message: p.message }))
+    await installVanilla(gameDir, mc, (p) => onProgress({ progress: 0.06 + p.progress * 0.5, message: p.message, speed: p.speed, active: p.active }))
   }
   return mc
 }
@@ -406,7 +406,7 @@ export async function importPack(
   onProgress({ progress: 0.01, message: `识别为 ${KIND_LABEL[probe.kind]} 整合包：${probe.name}` })
 
   if (probe.kind === 'modrinth') {
-    const r = await installMrpack(gameDir, archive, (p) => onProgress({ progress: 0.02 + p.progress * 0.96, message: p.message }))
+    const r = await installMrpack(gameDir, archive, (p) => onProgress({ progress: 0.02 + p.progress * 0.96, message: p.message, speed: p.speed, active: p.active }))
     await finishImport(gameDir, r.versionId, probe, r.name, onProgress)
     return { ...r, kind: probe.kind }
   }
@@ -415,7 +415,7 @@ export async function importPack(
       gameDir,
       archive,
       opts.curseApiKey ?? store.settings.curseforgeApiKey ?? '',
-      (p) => onProgress({ progress: 0.02 + p.progress * 0.96, message: p.message })
+      (p) => onProgress({ progress: 0.02 + p.progress * 0.96, message: p.message, speed: p.speed, active: p.active })
     )
     await finishImport(gameDir, r.versionId, probe, r.name, onProgress)
     return { ...r, kind: probe.kind }
@@ -525,7 +525,13 @@ async function downloadAtlMods(tmp: string, instanceDirPath: string, onProgress:
   onProgress({ progress: 0.68, message: `下载 ATLauncher 模组 ${items.length} 个` })
   const dl = new Downloader({
     concurrency: downloadConcurrency(),
-    onProgress: (p) => onProgress({ progress: 0.68, message: `下载模组 ${p.done}/${p.total}` })
+    onProgress: (p) =>
+      onProgress({
+        progress: 0.68,
+        message: `下载模组 ${p.done}/${p.total}${p.current ? ' · ' + p.current : ''}`,
+        speed: p.speed,
+        active: p.active
+      })
   })
   await dl.run(items.map((i) => ({ ...i, optional: true })))
 }

@@ -1,6 +1,6 @@
 {
   "name": "rgl-launcher",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "RGL（Rastar Group Launcher）— 多平台 Minecraft 启动器（手柄原生支持 / 多账号 / 整合包与模组管理）",
   "main": "./out/main/index.js",
   "author": "RGL Project",

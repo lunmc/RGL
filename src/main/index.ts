@@ -294,7 +294,7 @@ async function runCli(argv: string[]): Promise<void> {
       if (!fs.existsSync(jar)) await downloadFile(url, jar)
       process.stdout.write(`\n安装器就绪 ${(fs.statSync(jar).size / 1048576).toFixed(1)}MB\n`)
       const t1 = Date.now()
-      const r = await prefetchInstallerLibraries(jar, gameDir, (done, total, cur) =>
+      const r = await prefetchInstallerLibraries(jar, gameDir, (done, total, cur, extra) =>
         report({ progress: done / Math.max(total, 1), message: `预取 ${done}/${total} ${cur}` })
       )
       process.stdout.write(

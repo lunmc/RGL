@@ -244,10 +244,12 @@ export async function installLoader(
     // 以前只写 json 不下载，进游戏前才被启动时的补全逻辑抓下来，用户看到的是「缺依赖」。
     // 这里装完就把它们下齐，依赖走的是和原版库同一条多镜像通道。
     onProgress({ progress: 0.85, message: `补齐 ${LOADER_LABEL[loader]} 依赖库` })
-    await ensureLibraries(gameDir, result.json, (done, total) =>
+    await ensureLibraries(gameDir, result.json, (done, total, extra) =>
       onProgress({
         progress: 0.85 + (done / Math.max(total, 1)) * 0.13,
-        message: `依赖库 ${done}/${total}`
+        message: `依赖库 ${done}/${total}`,
+        speed: extra?.speed,
+        active: extra?.active
       })
     )
     onProgress({ progress: 0.99, message: '整理为单文件夹实例' })
@@ -329,8 +331,13 @@ export async function installLoader(
       onProgress({ progress: 0.9, message: '老版 Forge：按安装器清单直接写入版本' })
       const r = await installLegacyForge(jar, gameDir, id)
       onProgress({ progress: 0.94, message: `补齐依赖库（${r.libraries} 项）` })
-      await ensureLibraries(gameDir, r.json, (done, total) =>
-        onProgress({ progress: 0.94 + (done / Math.max(total, 1)) * 0.04, message: `依赖库 ${done}/${total}` })
+      await ensureLibraries(gameDir, r.json, (done, total, extra) =>
+        onProgress({
+          progress: 0.94 + (done / Math.max(total, 1)) * 0.04,
+          message: `依赖库 ${done}/${total}`,
+          speed: extra?.speed,
+          active: extra?.active
+        })
       )
       onProgress({ progress: 0.99, message: '整理为单文件夹实例' })
       await flattenAfterInstall(gameDir, id)
@@ -350,12 +357,14 @@ export async function installLoader(
   let prefetched = 0
   try {
     onProgress({ progress: 0.83, message: '解析安装器依赖清单' })
-    const pf = await prefetchInstallerLibraries(jar, gameDir, (done, total, current) => {
+    const pf = await prefetchInstallerLibraries(jar, gameDir, (done, total, current, extra) => {
       onProgress({
         progress: 0.84 + (done / Math.max(total, 1)) * 0.09,
         message: `预下载依赖库 ${done}/${total} · ${current}`,
         current: done,
-        total
+        total,
+        speed: extra?.speed,
+        active: extra?.active
       })
     })
     prefetched = pf.total
@@ -470,14 +479,14 @@ export async function installOptifineVersion(
   if (!hasVanilla) {
     onProgress({ progress: 0.01, message: `安装原版 ${mcVersion}` })
     await installVanilla(gameDir, mcVersion, (p) =>
-      onProgress({ progress: p.progress * 0.72, message: p.message, current: p.current, total: p.total })
+      onProgress({ progress: p.progress * 0.72, message: p.message, current: p.current, total: p.total, speed: p.speed, active: p.active })
     )
     base = 0.72
   }
   const span = 1 - base
   const r = await installOptifine(gameDir, mcVersion, build, {
     javaMajor: javaMajorForMc(mcVersion),
-    onProgress: (p) => onProgress({ progress: base + p.progress * span, message: p.message })
+    onProgress: (p) => onProgress({ progress: base + p.progress * span, message: p.message, speed: p.speed, active: p.active })
   })
   await flattenAfterInstall(gameDir, r.versionId)
   onProgress({ progress: 1, message: '安装完成' })
@@ -526,7 +535,7 @@ export async function installForgeWithOptifine(
   await beforeOptifine?.(r.versionId)
   onProgress({ progress: 0.9, message: `把 OptiFine ${optifine.type}_${optifine.patch} 放进实例 mods` })
   const mod = await installOptifineMod(gameDir, r.versionId, mcVersion, optifine, {
-    onProgress: (p) => onProgress({ progress: 0.9 + p.progress * 0.09, message: p.message })
+    onProgress: (p) => onProgress({ progress: 0.9 + p.progress * 0.09, message: p.message, speed: p.speed, active: p.active })
   })
   onProgress({ progress: 1, message: `Forge ${loaderVersion} + OptiFine 安装完成` })
   return { versionId: r.versionId, optifineFile: mod.file }
@@ -555,7 +564,7 @@ export async function installLoaderWithCompanion(
 ): Promise<{ versionId: string; companion: CompanionKind | null; companionVersion: string | null; files: string[] }> {
   onProgress({ progress: 0.02, message: `安装 ${LOADER_LABEL[loader]} 加载器 ${loaderVersion}` })
   const r = await installLoader(gameDir, mcVersion, loader, loaderVersion, (x) =>
-    onProgress({ progress: Math.min(0.8, 0.02 + x.progress * 0.78), message: x.message })
+    onProgress({ progress: Math.min(0.8, 0.02 + x.progress * 0.78), message: x.message, speed: x.speed, active: x.active })
   )
   if (!companion) {
     onProgress({ progress: 1, message: `${LOADER_LABEL[loader]} 安装完成` })

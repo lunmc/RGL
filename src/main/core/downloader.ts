@@ -76,7 +76,7 @@ export function fmtSpeed(bps: number | undefined): string {
  * 瓶颈在往返延迟，并发越高越快（HMCL 也是几十路），所以这类给 2 倍。
  */
 export function downloadConcurrency(multiplier = 1): number {
-  const base = Number(store.settings.concurrency) || 32
+  const base = Number(store.settings.concurrency) || 80
   return Math.max(4, Math.min(160, Math.round(base * multiplier)))
 }
 

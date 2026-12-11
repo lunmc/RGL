@@ -10,6 +10,7 @@ import { createInstanceVersion } from './instance'
 import { flattenAfterInstall } from './flatten'
 import { readInstanceMeta, writeInstanceMeta } from './instance-meta'
 import type { VersionJson } from './version-json'
+import type { ActiveDownload } from '../../shared/types'
 
 /**
  * 实例环境自检 / 自动补全
@@ -24,7 +25,11 @@ import type { VersionJson } from './version-json'
  * 健康实例只做几次 fileExists，不产生网络请求。
  */
 
-export type RepairProgress = (message: string, ratio?: number) => void
+export type RepairProgress = (
+  message: string,
+  ratio?: number,
+  extra?: { done?: number; total?: number; speed?: number; active?: ActiveDownload[] }
+) => void
 
 function exists(p: string): boolean {
   try {
@@ -146,8 +151,8 @@ export async function ensureInstanceEnvironment(
   // 4) 加载器依赖库 + 资源索引
   const merged3 = tryLoad(gameDir, versionId)
   if (merged3) {
-    const missing = await ensureLibraries(gameDir, merged3, (done, total) => {
-      onProgress(`补齐依赖库 ${done}/${total}`)
+    const missing = await ensureLibraries(gameDir, merged3, (done, total, extra) => {
+      onProgress(`补齐依赖库 ${done}/${total}`, undefined, { ...extra, done, total })
     })
     if (missing > 0) actions.push(`补齐 ${missing} 个依赖库`)
 
@@ -175,7 +180,13 @@ export async function ensureInstanceEnvironment(
             onProgress(`补下资源文件（${items.length} 个）`, 0.2)
             const dl = new Downloader({
               concurrency: downloadConcurrency(),
-              onProgress: (p) => onProgress(`资源 ${p.done}/${p.total}`, p.done / Math.max(p.total, 1))
+              onProgress: (p) =>
+                onProgress(`资源 ${p.done}/${p.total}`, p.done / Math.max(p.total, 1), {
+                  done: p.done,
+                  total: p.total,
+                  speed: p.speed,
+                  active: p.active
+                })
             })
             await dl.run(items)
             actions.push('补下资源文件')

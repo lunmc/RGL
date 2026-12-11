@@ -51,10 +51,10 @@ import { downloadVersionTo, installWithDependencies, listProjectVersions, search
 import { defaultExportName, exportInstance, importPack, probePack, type ExportFormat } from './core/packio'
 import { ensureInstanceEnvironment, type RepairProgress } from './core/repair'
 import { listPackFiles, listModFiles, modFilterMeta, packFilterMeta, searchModsUnified, searchPacks } from './core/pack-search'
-import { cfFileUrls, downloadCfFile, getCfProject, parseCurseRef, pickCfFile, searchCfMods } from './core/curseforge'
+import { cfFileUrls, getCfProject, parseCurseRef, pickCfFile, searchCfMods } from './core/curseforge'
 import { backupSave, deleteSave, listSaves, savesDir } from './core/saves'
 import { closeHid, hidAvailable, listHidDevices, openHid, readHid } from './core/gamepad-hid'
-import { downloadFile } from './core/downloader'
+import { Downloader, downloadConcurrency, downloadFile } from './core/downloader'
 
 function send(channel: string, payload: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -183,6 +183,29 @@ function runTask(
     })
 }
 
+/**
+ * 和 runTask 一样把进度送进左下角下载面板，但保留 invoke 的返回值语义：
+ * 模组安装、更新包下载这类操作界面要拿结果继续渲染，不能改成「返回 taskId 再轮询」。
+ * 失败时任务条按「已取消」收掉，错误提示交给调用方原来的 catch，避免弹两次。
+ */
+async function trackTask<T>(
+  taskId: string,
+  fn: (report: ReturnType<typeof makeReporter>) => Promise<T>
+): Promise<T> {
+  const report = makeReporter(taskId)
+  log.info('任务开始', taskId)
+  try {
+    const data = await fn(report)
+    report({ progress: 1, message: '完成', status: 'done', data })
+    return data
+  } catch (e) {
+    const msg = (e as Error)?.message ?? String(e)
+    log.error('任务失败', taskId, msg)
+    report({ progress: 0, message: msg, status: 'cancelled' })
+    throw e
+  }
+}
+
 export function registerIpc(): void {
   /* -------------------------------- settings -------------------------------- */
   ipcMain.handle('settings:get', () => store.settings)
@@ -209,12 +232,39 @@ export function registerIpc(): void {
   ipcMain.handle('update:check', (_e, force: boolean) => checkUpdate(Boolean(force)))
   ipcMain.handle('update:version', () => app.getVersion())
   ipcMain.handle('update:apply', async () => {
-    const result = await applyUpdate((p) => {
-      for (const w of BrowserWindow.getAllWindows()) w.webContents.send('update:progress', p)
-    })
-    // 覆盖脚本已经在等主进程退出，这里尽快让位
-    if (result.restarted) setTimeout(() => app.quit(), 600)
-    return result
+    // 更新包下载也算「软件内的下载行为」：同时推进左下角下载面板
+    const taskId = `update-${++taskSeq}`
+    const report = makeReporter(taskId)
+    let lastAt = 0
+    let lastBytes = 0
+    let speed = 0
+    try {
+      const result = await applyUpdate((p) => {
+        for (const w of BrowserWindow.getAllWindows()) w.webContents.send('update:progress', p)
+        if (p.phase === 'replace') {
+          report({ progress: 0.99, message: '替换文件并重启' })
+          return
+        }
+        const now = Date.now()
+        if (now - lastAt >= 400) {
+          speed = lastAt ? Math.max(0, ((p.received - lastBytes) / (now - lastAt)) * 1000) : 0
+          lastAt = now
+          lastBytes = p.received
+        }
+        report({
+          progress: Math.max(0.01, Math.min(0.98, p.percent / 100)),
+          message: `下载更新 ${(p.received / 1048576).toFixed(1)}/${(p.total / 1048576).toFixed(1)} MB`,
+          speed
+        })
+      })
+      report({ progress: 1, message: '更新包就绪', status: 'done' })
+      // 覆盖脚本已经在等主进程退出，这里尽快让位
+      if (result.restarted) setTimeout(() => app.quit(), 600)
+      return result
+    } catch (e) {
+      report({ progress: 0, message: (e as Error)?.message ?? String(e), status: 'cancelled' })
+      throw e
+    }
   })
 
   /* -------------------------------- versions -------------------------------- */
@@ -571,19 +621,44 @@ export function registerIpc(): void {
   )
   ipcMain.handle(
     'mods:install-cf-file',
-    async (
+    (
       _e,
       p: { versionId: string; fileId: number; fileName: string; fileSize?: number; title?: string }
-    ) => {
-      const dir = modsDirFor(contentDirFor(p.versionId))
-      ensureDir(dir)
-      const name = path.basename(p.fileName)
-      const dest = path.join(dir, name)
-      if (!(fs.existsSync(dest) && p.fileSize && fs.statSync(dest).size === p.fileSize)) {
-        await downloadFile(cfFileUrls(p.fileId, name), dest, undefined, p.fileSize || undefined)
-      }
-      return { file: dest, title: p.title ?? name, fileName: name, installed: [dest], missing: [] }
-    }
+    ) =>
+      trackTask(`mod-${++taskSeq}`, async (report) => {
+        const dir = modsDirFor(contentDirFor(p.versionId))
+        ensureDir(dir)
+        const name = path.basename(p.fileName)
+        const dest = path.join(dir, name)
+        if (!(fs.existsSync(dest) && p.fileSize && fs.statSync(dest).size === p.fileSize)) {
+          report({ progress: 0.05, message: `下载 ${p.title ?? name}` })
+          const dl = new Downloader({
+            concurrency: downloadConcurrency(),
+            retryFailed: true,
+            onProgress: (x) => {
+              report({
+                progress: 0.05 + (x.done / Math.max(x.total, 1)) * 0.9,
+                message: `下载 ${x.current || name}`,
+                speed: x.speed,
+                active: x.active
+              })
+            }
+          })
+          // forgecdn 的两个域名轮着试：单个域名偶发 5xx 时不用整批重来
+          let lastErr: unknown
+          for (const url of cfFileUrls(p.fileId, name)) {
+            try {
+              await dl.run([{ url, dest, size: p.fileSize || undefined, label: name }])
+              lastErr = undefined
+              break
+            } catch (e) {
+              lastErr = e
+            }
+          }
+          if (lastErr) throw lastErr
+        }
+        return { file: dest, title: p.title ?? name, fileName: name, installed: [dest], missing: [] }
+      })
   )
   ipcMain.handle(
     'mods:versions',
@@ -595,17 +670,29 @@ export function registerIpc(): void {
     async (
       _e,
       p: { versionId: string; version: ModVersionInfo; gameVersion?: string; loader?: string; projectId?: string }
-    ) => {
-      const dir = modsDirFor(contentDirFor(p.versionId))
-      const r = await installWithDependencies({
-        version: p.version,
-        destDir: dir,
-        gameVersion: p.gameVersion,
-        loader: p.loader,
-        rootProjectId: p.projectId
+    ) =>
+      trackTask(`mod-${++taskSeq}`, async (report) => {
+        const dir = modsDirFor(contentDirFor(p.versionId))
+        report({ progress: 0.02, message: `安装 ${p.version.fileName || p.version.name}` })
+        const r = await installWithDependencies({
+          version: p.version,
+          destDir: dir,
+          gameVersion: p.gameVersion,
+          loader: p.loader,
+          rootProjectId: p.projectId,
+          onProgress: (message) => report({ progress: 0.05, message }),
+          onDownload: (d) =>
+            report({
+              progress: d.total ? 0.05 + (d.done / d.total) * 0.92 : 0.3,
+              message: `下载模组 ${d.done}/${d.total}${d.current ? ' · ' + d.current : ''}`,
+              current: d.done,
+              total: d.total,
+              speed: d.speed,
+              active: d.active
+            })
+        })
+        return { file: path.join(dir, r.installed[0] ?? ''), installed: r.installed, missing: r.missing }
       })
-      return { file: path.join(dir, r.installed[0] ?? ''), installed: r.installed, missing: r.missing }
-    }
   )
 
   /* ------------------------- CurseForge（无 Key 安装） ------------------------ */
@@ -629,20 +716,47 @@ export function registerIpc(): void {
 
   ipcMain.handle(
     'mods:install-curse',
-    async (_e, p: { versionId: string; input: string; gameVersion?: string; loader?: string }) => {
-      const ref = parseCurseRef(p.input)
-      if (!ref) throw new Error('无法识别的 CurseForge 链接或 ID')
-      const project = await getCfProject({ ...ref, kind: ref.kind === 'mc-modpacks' ? 'mc-mods' : ref.kind })
-      const file = pickCfFile(project, {
-        gameVersion: p.gameVersion,
-        loader: p.loader,
-        fileId: ref.fileId
+    (_e, p: { versionId: string; input: string; gameVersion?: string; loader?: string }) =>
+      trackTask(`mod-${++taskSeq}`, async (report) => {
+        report({ progress: 0.02, message: '查询 CurseForge 项目' })
+        const ref = parseCurseRef(p.input)
+        if (!ref) throw new Error('无法识别的 CurseForge 链接或 ID')
+        const project = await getCfProject({ ...ref, kind: ref.kind === 'mc-modpacks' ? 'mc-mods' : ref.kind })
+        const file = pickCfFile(project, {
+          gameVersion: p.gameVersion,
+          loader: p.loader,
+          fileId: ref.fileId
+        })
+        if (!file) throw new Error(`没有匹配 ${p.gameVersion ?? ''} ${p.loader ?? ''} 的文件`)
+        const dir = modsDirFor(contentDirFor(p.versionId))
+        ensureDir(dir)
+        const name = path.basename(file.name)
+        const dest = path.join(dir, name)
+        let lastErr: unknown
+        for (const url of cfFileUrls(file.id, name)) {
+          try {
+            report({ progress: 0.06, message: `下载 ${project.title}` })
+            const dl = new Downloader({
+              concurrency: downloadConcurrency(),
+              retryFailed: true,
+              onProgress: (x) =>
+                report({
+                  progress: 0.06 + (x.done / Math.max(x.total, 1)) * 0.9,
+                  message: `下载 ${x.current || name}`,
+                  speed: x.speed,
+                  active: x.active
+                })
+            })
+            await dl.run([{ url, dest, size: file.size || undefined, label: name }])
+            lastErr = undefined
+            break
+          } catch (e) {
+            lastErr = e
+          }
+        }
+        if (lastErr) throw lastErr
+        return { file: dest, title: project.title, fileName: name }
       })
-      if (!file) throw new Error(`没有匹配 ${p.gameVersion ?? ''} ${p.loader ?? ''} 的文件`)
-      const dir = modsDirFor(contentDirFor(p.versionId))
-      const dest = await downloadCfFile(file, dir)
-      return { file: dest, title: project.title, fileName: path.basename(dest) }
-    }
   )
 
   ipcMain.handle('modpacks:install-curse', (_e, p: { input: string; gameVersion?: string }) => {
@@ -677,7 +791,7 @@ export function registerIpc(): void {
         store.settings.gameDir,
         tmp,
         { curseApiKey: store.settings.curseforgeApiKey },
-        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message, speed: x.speed, active: x.active })
       )
       return { ...result, title: project.title }
     })
@@ -716,7 +830,7 @@ export function registerIpc(): void {
           store.settings.gameDir,
           tmp,
           { curseApiKey: store.settings.curseforgeApiKey },
-          (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+          (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message, speed: x.speed, active: x.active })
         )
       })
       return taskId
@@ -738,7 +852,7 @@ export function registerIpc(): void {
         store.settings.gameDir,
         tmp,
         { curseApiKey: store.settings.curseforgeApiKey },
-        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message })
+        (x) => report({ progress: 0.1 + x.progress * 0.9, message: x.message, speed: x.speed, active: x.active })
       )
       return result
     })
@@ -791,7 +905,7 @@ export function registerIpc(): void {
             loaderVersion: p.loaderVersion,
             name: p.name
           },
-          (x) => report({ progress: x.progress, message: x.message })
+          (x) => report({ progress: x.progress, message: x.message, speed: x.speed, active: x.active })
         )
         return result
       })
@@ -821,7 +935,7 @@ export function registerIpc(): void {
           p.format,
           dest,
           { includeSaves: p.includeSaves, curseApiKey: store.settings.curseforgeApiKey, version: p.version },
-          (x) => report({ progress: x.progress, message: x.message })
+          (x) => report({ progress: x.progress, message: x.message, speed: x.speed, active: x.active })
         )
       })
       return taskId
@@ -843,7 +957,7 @@ export function registerIpc(): void {
         store.settings.gameDir,
         r.filePaths[0],
         { curseApiKey: store.settings.curseforgeApiKey },
-        (x) => report({ progress: x.progress, message: x.message })
+        (x) => report({ progress: x.progress, message: x.message, speed: x.speed, active: x.active })
       )
       return result
     })
@@ -852,8 +966,15 @@ export function registerIpc(): void {
   ipcMain.handle('versions:repair', (_e, versionId: string) => {
     const taskId = `repair-${++taskSeq}`
     runTask(taskId, async (report) => {
-      const progress: RepairProgress = (message, ratio) =>
-        report({ progress: Math.min(0.99, ratio ?? 0.3), message })
+      const progress: RepairProgress = (message, ratio, extra) =>
+        report({
+          progress: Math.min(0.99, ratio ?? 0.3),
+          message,
+          current: extra?.done,
+          total: extra?.total,
+          speed: extra?.speed,
+          active: extra?.active
+        })
       const actions = await ensureInstanceEnvironment(store.settings.gameDir, versionId, progress)
       return { actions }
     })

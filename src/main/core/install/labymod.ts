@@ -5,6 +5,7 @@ import type { Artifact, Library, VersionJson } from '../version-json'
 import { Downloader, downloadConcurrency, downloadFile } from '../downloader'
 import { fetchJson } from '../http'
 import { ensureDir, gamePaths } from '../../paths'
+import type { ActiveDownload } from '../../../shared/types'
 import { log } from '../../log'
 import { ensureLibraries, planAssets, versionDir, versionJsonPath } from './vanilla'
 
@@ -164,7 +165,12 @@ export async function installLabyMod(
   gameDir: string,
   mc: string,
   channel: LabyChannel,
-  onProgress: (p: { progress: number; message: string }) => void
+  onProgress: (p: {
+    progress: number
+    message: string
+    speed?: number
+    active?: ActiveDownload[]
+  }) => void
 ): Promise<LabyInstallResult> {
   onProgress({ progress: 0.02, message: '获取 LabyMod 清单' })
   const man = await fetchLabyModManifest(channel)
@@ -247,10 +253,12 @@ export async function installLabyMod(
 
   // 3) 依赖库
   onProgress({ progress: 0.3, message: `下载依赖库（${libs.length}）` })
-  const libTotal = await ensureLibraries(gameDir, json, (done, total) =>
+  const libTotal = await ensureLibraries(gameDir, json, (done, total, extra) =>
     onProgress({
       progress: 0.3 + (done / Math.max(total, 1)) * 0.35,
-      message: `依赖库 ${done}/${total}`
+      message: `依赖库 ${done}/${total}`,
+      speed: extra?.speed,
+      active: extra?.active
     })
   )
   log.info(`LabyMod 依赖库：新增 ${libTotal} 个`)
@@ -279,7 +287,9 @@ export async function installLabyMod(
         onProgress: (p) =>
           onProgress({
             progress: 0.67 + (p.done / Math.max(p.total, 1)) * 0.32,
-            message: `资源 ${p.done}/${p.total}`
+            message: `资源 ${p.done}/${p.total}`,
+            speed: p.speed,
+            active: p.active
           })
       })
       const r = await dl.run(assetItems)

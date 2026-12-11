@@ -10,6 +10,7 @@ import { pickJava } from '../java'
 import { gamePaths, launcherDataDirSafe, ensureDir } from '../../paths'
 import { contentDirFor } from '../instance'
 import { modsDirFor } from '../mods'
+import type { ActiveDownload } from '../../../shared/types'
 import { log } from '../../log'
 
 /**
@@ -118,7 +119,7 @@ function gameRootInside(tempHome: string): string {
 export async function ensureOptifineJar(
   mc: string,
   build: Pick<OptifineBuild, 'type' | 'patch' | 'filename'>,
-  onProgress?: (p: { progress: number; message: string }) => void
+  onProgress?: (p: { progress: number; message: string; speed?: number; active?: ActiveDownload[] }) => void
 ): Promise<string> {
   const report = onProgress ?? (() => undefined)
   const cacheDir = path.join(launcherDataDirSafe(), 'optifine')
@@ -160,7 +161,7 @@ export async function installOptifineMod(
   opts: {
     /** 实例内容目录（隔离时是 versions/<id>，未隔离时是游戏根目录），默认按隔离实例算 */
     contentDir?: string
-    onProgress?: (p: { progress: number; message: string }) => void
+    onProgress?: (p: { progress: number; message: string; speed?: number; active?: ActiveDownload[] }) => void
   } = {}
 ): Promise<{ file: string; modsDir: string }> {
   const report = opts.onProgress ?? (() => undefined)
@@ -198,7 +199,7 @@ export async function installOptifineMod(
 
 export interface OptifineInstallOptions {
   javaMajor?: number
-  onProgress?: (p: { progress: number; message: string }) => void
+  onProgress?: (p: { progress: number; message: string; speed?: number; active?: ActiveDownload[] }) => void
 }
 
 /**

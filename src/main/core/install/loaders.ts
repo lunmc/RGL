@@ -13,6 +13,7 @@ import { Downloader, downloadConcurrency, downloadFile, downloadMultiPart } from
 import { pickJava } from '../java'
 import { log } from '../../log'
 import type { VersionJson } from '../version-json'
+import type { ActiveDownload } from '../../../shared/types'
 
 export type LoaderType = 'fabric' | 'quilt' | 'forge' | 'neoforge'
 
@@ -373,7 +374,12 @@ interface PrefetchLibrary {
 export async function prefetchInstallerLibraries(
   installerJar: string,
   gameDir: string,
-  onProgress?: (done: number, total: number, current: string) => void
+  onProgress?: (
+    done: number,
+    total: number,
+    current: string,
+    extra?: { speed?: number; active?: ActiveDownload[] }
+  ) => void
 ): Promise<{ total: number; downloaded: number }> {
   const zip = new AdmZip(installerJar)
   const readJson = (name: string): any => {
@@ -419,7 +425,7 @@ export async function prefetchInstallerLibraries(
     concurrency: downloadConcurrency(),
     onProgress: (p) => {
       downloaded = p.done
-      onProgress?.(p.done, p.total, p.current)
+      onProgress?.(p.done, p.total, p.current, { speed: p.speed, active: p.active })
     }
   })
   // 预取是加速手段，个别库失败不该让整批回退（安装器自己还能补下）

@@ -178,6 +178,8 @@ export interface ModVersionInfo {
   downloadUrl: string
   fileName: string
   fileSize: number
+  /** 文件校验值（Modrinth 提供时带上，用于分段合并后校验） */
+  sha1?: string
   dependencies: { projectId: string; dependencyType: string }[]
   versionType?: string
 }

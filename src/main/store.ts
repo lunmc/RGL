@@ -20,7 +20,7 @@ const DEFAULT_SETTINGS: Settings = {
   windowHeight: 720,
   fullscreen: false,
   downloadSource: 'bmclapi',
-  concurrency: 32,
+  concurrency: 80,
   language: 'zh-CN',
   gamepadEnabled: true,
   gamepadDeadzone: 0.18,
@@ -54,8 +54,12 @@ function load(): StoreShape {
     activeAccountId: raw.activeAccountId ?? null
   }
   if (!cache.settings.gameDir) cache.settings.gameDir = defaultGameDir()
-  // 旧版本的「下载并发数」只存在界面里、没接到下载器，历史值（16）沿用下来只会拖慢下载
-  if (!(cache.settings.concurrency >= 32)) cache.settings.concurrency = 32
+  // 旧版本默认值 16 / 32 是「界面里存着、没真正接满下载器」的年代留下的，
+  // 沿用下来只会拖慢下载；这里把旧默认值抬到新的 80，用户手动调过的其它值不动
+  {
+    const c = cache.settings.concurrency
+    if (!(c >= 16) || c === 16 || c === 32) cache.settings.concurrency = 80
+  }
   if (!cache.activeAccountId && cache.accounts.length) {
     cache.activeAccountId = cache.accounts[0].id
   }
