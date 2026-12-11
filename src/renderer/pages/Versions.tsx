@@ -4,6 +4,7 @@ import { Btn, Empty, Field, Modal, Switch, formatDate } from '../components/ui'
 import { Icon } from '../components/Icon'
 import { useApp } from '../state/store'
 import { loaderLabel, splitBaseVersions } from '../lib/labels'
+import { cleanInstanceName, instanceNameError } from '@shared/instanceName'
 
 type Tab = 'installed' | 'install'
 
@@ -1165,7 +1166,7 @@ export function VersionsPage() {
             <br />
             改名后实例里的模组、存档、配置都在新文件夹下，互不影响。
           </div>
-          <Field label="实例名（仅字母、数字、- 和 _）">
+          <Field label="实例名（字母、数字、. - 和 _）">
             <input
               data-focusable="true"
               className="input"
@@ -1178,11 +1179,12 @@ export function VersionsPage() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
-                  const name = askName.trim()
-                  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
-                    setAskErr('只能使用英文字母、数字、- 和 _（不能有空格或中文）')
+                  const bad = instanceNameError(askName)
+                  if (bad) {
+                    setAskErr(bad)
                     return
                   }
+                  const name = cleanInstanceName(askName)
                   setAsk(null)
                   void ask.run(name)
                 }
@@ -1202,11 +1204,12 @@ export function VersionsPage() {
               variant="primary"
               icon="download"
               onClick={() => {
-                const name = askName.trim()
-                if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
-                  setAskErr('只能使用英文字母、数字、- 和 _（不能有空格或中文）')
+                const bad = instanceNameError(askName)
+                if (bad) {
+                  setAskErr(bad)
                   return
                 }
+                const name = cleanInstanceName(askName)
                 setAsk(null)
                 void ask.run(name)
               }}

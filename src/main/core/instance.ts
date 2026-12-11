@@ -4,6 +4,9 @@ import path from 'node:path'
 import { ensureDir, gamePaths, instanceDir } from '../paths'
 import { store } from '../store'
 import { log } from '../log'
+import { cleanInstanceName, INSTANCE_NAME_RE, instanceNameError } from '../../shared/instanceName'
+
+export { INSTANCE_NAME_RE }
 
 /**
  * 完整实例模型
@@ -211,8 +214,7 @@ export async function ensureAllInstances(): Promise<void> {
   }
 }
 
-/** 实例名只允许英文、数字、- 和 _（文件夹名和版本号完全一致） */
-export const INSTANCE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
+/** 实例名规则见 src/shared/instanceName.ts（字母、数字、`.`、`-`、`_`） */
 
 /**
  * 重命名实例：文件夹、json、jar 一起改名，json 里的 id 同步，
@@ -220,7 +222,9 @@ export const INSTANCE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
  */
 export async function renameInstance(fromId: string, toId: string): Promise<string> {
   if (fromId === toId) return toId
-  if (!INSTANCE_NAME_RE.test(toId)) throw new Error('实例名只能用英文、数字、- 和 _')
+  const err = instanceNameError(toId)
+  if (err) throw new Error(err)
+  toId = cleanInstanceName(toId)
   const s = store.settings
   const root = gamePaths(s.gameDir).versions
   const from = path.join(root, fromId)

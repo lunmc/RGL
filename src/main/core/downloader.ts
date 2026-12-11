@@ -557,6 +557,18 @@ export class Downloader {
           } else if (!res.ok || !res.body) {
             throw new Error(`HTTP ${res.status}`)
           } else {
+            // 续传前先核对服务器给的区间：有的 CDN 收下 `Range: bytes=N-` 却从 0 开始
+            // 回数据（或回了个别的区间），照旧 append 就会拼出一个更大的坏文件
+            // （实测过：期望 724243 字节，落盘 1019723 = 724243 + 旧 .part）。
+            if (res.status === 206) {
+              const cr = res.headers.get('content-range') ?? ''
+              const m = /bytes\s+(\d+)-/i.exec(cr)
+              const gotStart = m ? Number(m[1]) : -1
+              if (gotStart !== have) {
+                await fsp.rm(tmp, { force: true }).catch(() => undefined)
+                throw new Error(`Range 起点不符（请求 ${have}，响应 ${cr || '无'}）`)
+              }
+            }
             liveBody = res.body as unknown as BodyInit
             const expected = Number(res.headers.get('content-length') ?? 0) + (res.status === 206 ? have : 0)
             const ticker = new Transform({
@@ -581,7 +593,10 @@ export class Downloader {
             }
           }
           if (item.size && (await fsp.stat(tmp)).size !== item.size) {
-            throw new Error(`大小不符 (期望 ${item.size}, 实际 ${(await fsp.stat(tmp)).size})`)
+            const bad = (await fsp.stat(tmp)).size
+            // 大小对不上说明这份 .part 已经不可信了，留着下次续传只会一直对不上
+            await fsp.rm(tmp, { force: true }).catch(() => undefined)
+            throw new Error(`大小不符 (期望 ${item.size}, 实际 ${bad})`)
           }
           if (item.sha1) {
             const actual = await sha1File(tmp)
@@ -889,6 +904,13 @@ export async function downloadMultiPart(
         if (res.status === 416) throw new Error('Range 被拒绝')
         if (res.status === 429) throw new Error('HTTP 429')
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
+        // 有的源会忽略 Range 直接回整个文件（HTTP 200）。这种响应写进本段文件会
+        // 超出分段边界，合并后整包变大（实测过：期望 23.4MB 合并出 29MB），
+        // 所以只要不是 206、又不是「本段就是整个文件」，一律判这条源不可用。
+        if (res.status !== 206 && !(start === 0 && done === 0 && len === total)) {
+          res.body.cancel().catch(() => undefined)
+          throw new Error(`源忽略了 Range（HTTP ${res.status}）`)
+        }
         const counter = new Transform({
           transform(c: Buffer, _e, cb) {
             done += c.length
