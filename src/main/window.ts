@@ -2,6 +2,7 @@ import { app, BrowserWindow, Menu, Tray, nativeImage } from 'electron'
 import path from 'node:path'
 import { store } from './store'
 import { log } from './log'
+import { TRAY_ICON_DATA_URL } from './trayIcon'
 
 /**
  * 主窗口 / 托盘 / 退出流程的公共入口。
@@ -30,13 +31,22 @@ export function markQuitting(): void {
   quitting = true
 }
 
+/** 托盘图标：优先用内嵌 base64，兼容打包后 asar 里没有 resources 目录的情况 */
+function buildTrayImage(): Electron.NativeImage {
+  let img = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL)
+  if (img.isEmpty()) img = nativeImage.createFromPath(path.join(__dirname, '../../resources/icon.png'))
+  if (img.isEmpty()) img = nativeImage.createFromPath(path.join(process.resourcesPath ?? '', 'icon.png'))
+  if (img.isEmpty()) return nativeImage.createEmpty()
+  return img.resize({ width: 16, height: 16 })
+}
+
 export function ensureTray(): Tray | null {
   if (tray) return tray
   try {
-    let img = nativeImage.createFromPath(path.join(__dirname, '../../resources/icon.png'))
-    if (img.isEmpty()) img = nativeImage.createFromPath(path.join(process.resourcesPath ?? '', 'icon.png'))
-    if (img.isEmpty()) img = nativeImage.createEmpty()
-    tray = new Tray(img.resize({ width: 16, height: 16 }))
+    const img = buildTrayImage()
+    if (img.isEmpty()) log.warn('托盘图标为空，检查内嵌图标数据')
+    else log.info(`托盘图标就绪 ${img.getSize().width}x${img.getSize().height}`)
+    tray = new Tray(img)
     tray.setToolTip('Rastar Group Launcher')
     tray.setContextMenu(
       Menu.buildFromTemplate([

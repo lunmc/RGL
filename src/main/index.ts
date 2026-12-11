@@ -65,6 +65,13 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => {    mainWindow?.show()
+    // 截图模式：RGL_SHOT_TRAY=1 用来验证托盘图标（隐藏窗口后截图桌面）
+    if (process.env.RGL_SHOT_TRAY) {
+      setTimeout(() => {
+        log.info('SHOT_TRAY：最小化到托盘')
+        hideToTray()
+      }, 3500)
+    }
     // 截图模式：RGL_SHOT_CLOSE=1 用来验证「关闭启动器」选择框
     if (process.env.RGL_SHOT_CLOSE) {
       setTimeout(() => {
