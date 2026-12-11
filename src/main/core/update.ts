@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { app, shell } from 'electron'
 import type { ApplyUpdateResult, ReleaseAsset, UpdateInfo, UpdateProgress } from '../../shared/types'
 import { launcherDataDir } from '../paths'
@@ -20,6 +20,11 @@ import { log } from '../log'
 export const GITEE_REPO = 'JBountyWave/rgl'
 const RELEASES_API = `https://gitee.com/api/v5/repos/${GITEE_REPO}/releases?page=1&per_page=30&direction=desc`
 export const RELEASES_PAGE = `https://gitee.com/${GITEE_REPO}/releases`
+
+/** 检查更新用的地址；RGL_UPDATE_FEED 只给本地联调（起个 http 服务冒充发行版列表）用 */
+function releasesApi(): string {
+  return process.env.RGL_UPDATE_FEED || RELEASES_API
+}
 
 interface State {
   /** 上次网络检查的本地日期（YYYY-MM-DD） */
@@ -142,7 +147,7 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
   let fetchError: unknown = null
   try {
     // 仓库还没发过版时 /releases/latest 会 404，直接用列表接口取最新一条更稳
-    const list = await fetchJson<GiteeRelease[]>(RELEASES_API, {
+    const list = await fetchJson<GiteeRelease[]>(releasesApi(), {
       headers: { Accept: 'application/json' },
       retries: 1
     })
@@ -297,18 +302,64 @@ export async function applyUpdateFile(target: string, src: string): Promise<void
       say(`launch failed: ${String(e)}`)
     }
   }
-  for (let i = 0; i < 400; i++) {
+  /**
+   * 覆盖目标 exe。直接 copyFileSync 在旧进程还没完全退出时会 EBUSY，
+   * 所以顺手加一条「改名让位」的路子：先把旧文件改成 xxx.rgl-old（改名通常还能成功），
+   * 再把新文件写进去；启动时会清掉 .rgl-old。两条都失败就等下一轮。
+   */
+  const tryReplace = (): boolean => {
     try {
       fs.copyFileSync(src, target)
-      say(`replaced after ${i} tries`)
-      launchTarget()
-      setTimeout(() => app.exit(0), 300)
-      return
+      return true
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw e
+    }
+    try {
+      const old = `${target}.rgl-old`
+      try {
+        fs.rmSync(old, { force: true })
+      } catch {
+        /* 上一轮的被占用，忽略 */
+      }
+      if (fs.existsSync(target)) fs.renameSync(target, old)
+      fs.copyFileSync(src, target)
+      say('replaced via rename')
+      return true
+    } catch {
+      return false
+    }
+  }
+  /**
+   * 老版本被「关闭启动器」确认弹窗或最小化到托盘拦住时，进程会一直活着，文件永远 EBUSY。
+   * 等 10 秒还覆盖不上，就把仍在运行同一个 exe 的旧进程强杀（按可执行文件路径精确匹配，
+   * 不会误伤同名但不同路径的进程，也不会杀助手自己）。
+   */
+  const killHolders = (): void => {
+    const safe = target.replace(/'/g, "''")
+    const ps =
+      `Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -ieq '${safe}' -and $_.ProcessId -ne ${process.pid} } | ` +
+      `ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+    execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true }, (e) => {
+      if (e) say(`kill failed: ${e.message}`)
+      else say('killed holders')
+    })
+  }
+  for (let i = 0; i < 800; i++) {
+    if (i === 40 || i === 120) killHolders()
+    try {
+      if (tryReplace()) {
+        say(`replaced after ${i} tries`)
+        launchTarget()
+        setTimeout(() => app.exit(0), 300)
+        return
+      }
+      if (i % 20 === 0) say(`retry ${i}: 目标文件被占用`)
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code ?? String(e)
       if (i % 20 === 0) say(`retry ${i}: ${code}`)
-      await new Promise((r) => setTimeout(r, 150))
     }
+    await new Promise((r) => setTimeout(r, 250))
   }
   say('replace-failed')
   launchTarget()

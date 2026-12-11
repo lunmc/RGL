@@ -55,7 +55,7 @@ import { cfFileUrls, getCfProject, parseCurseRef, pickCfFile, searchCfMods } fro
 import { backupSave, deleteSave, listSaves, savesDir } from './core/saves'
 import { closeHid, hidAvailable, listHidDevices, openHid, readHid } from './core/gamepad-hid'
 import { Downloader, downloadConcurrency, downloadFile } from './core/downloader'
-import { applyLaunchWindowAction, hideToTray, quitApp, showMain } from './window'
+import { applyLaunchWindowAction, hideToTray, markQuitting, quitApp, showMain } from './window'
 import { cancelFileDownload, defaultDownloadDir, downloadAny } from './core/filedl'
 
 function send(channel: string, payload: unknown): void {
@@ -301,8 +301,13 @@ export function registerIpc(): void {
         })
       })
       report({ progress: 1, message: '更新包就绪', status: 'done' })
-      // 覆盖脚本已经在等主进程退出，这里尽快让位
-      if (result.restarted) setTimeout(() => app.quit(), 600)
+      // 覆盖助手已经在等主进程退出，这里必须真的退出：
+      // 用 app.quit() 会被「关闭启动器时」的确认弹窗/最小化到托盘拦住，
+      // 进程一直活着 → 助手覆盖时 EBUSY → 重启回来还是旧版本。所以直接 app.exit。
+      if (result.restarted) {
+        markQuitting()
+        setTimeout(() => app.exit(0), 600)
+      }
       return result
     } catch (e) {
       report({ progress: 0, message: (e as Error)?.message ?? String(e), status: 'cancelled' })

@@ -11,7 +11,7 @@ import { ensureDir } from './paths'
 import { ensureAllInstances, isolationInfo, setIsolated } from './core/instance'
 import { flattenAll, flattenVersion } from './core/flatten'
 import { migrateGameDirIfNeeded, migrateLegacyLauncherData, setupPortableUserData } from './portable'
-import { hideToTray, isQuitting, setMainWindow } from './window'
+import { getMainWindow, hideToTray, isQuitting, setMainWindow } from './window'
 
 const isDev = !app.isPackaged
 
@@ -616,8 +616,7 @@ async function runCli(argv: string[]): Promise<void> {
 }
 
 const cliMode =
-  process.argv.includes('--install') ||
-  process.argv.includes('--install-loader') ||
+  process.argv.includes('--install') ||  process.argv.includes('--install-loader') ||
   process.argv.includes('--install-forge') ||
   process.argv.includes('--prefetch-forge') ||
   process.argv.includes('--install-curse') ||
@@ -642,6 +641,23 @@ const cliMode =
   process.argv.includes('--dry-launch') ||
   process.argv.includes('--launch-test') ||
   process.argv.includes('--apply-update')
+
+// 单实例：同一份配置只允许一个启动器在跑。多开不仅会抢配置，还会把正在更新的 exe 锁住，
+// 更新助手覆盖文件时一直 EBUSY，表现就是「更新完成还是原版本」。
+// 命令行模式和更新助手不参与（它们本来就该独立运行）。
+if (!cliMode) {
+  if (!app.requestSingleInstanceLock()) {
+    app.exit(0)
+  } else {
+    app.on('second-instance', () => {
+      const w = getMainWindow()
+      if (!w) return
+      if (w.isMinimized()) w.restore()
+      w.show()
+      w.focus()
+    })
+  }
+}
 
 app.whenReady().then(async () => {
   // 更新上来以后，把同目录里带版本号的旧启动器清掉
