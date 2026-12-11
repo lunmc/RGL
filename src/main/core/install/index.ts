@@ -381,14 +381,17 @@ export async function installLoader(
   })
   const majorHint = javaMajorForMc(mcVersion)
   let runJar = jar
+  let canOffline = false
   try {
-    runJar = await prepareForgeInstaller(
+    const prep = await prepareForgeInstaller(
       jar,
       gameDir,
       mcVersion,
       (msg) => onProgress({ progress: 0.93, message: msg }),
       majorHint
     )
+    runJar = prep.jar
+    canOffline = prep.offline
   } catch (e) {
     log.warn('安装器预处理失败，按原样运行', String(e))
     runJar = jar
@@ -403,7 +406,10 @@ export async function installLoader(
     const short = message.length > 100 ? message.slice(0, 100) + '…' : message
     onProgress({ progress: installerRatio, message: short })
   }
-  const runIt = (jarPath: string): Promise<InstallerRunResult & { elapsed: number }> => {
+  const runIt = (
+    jarPath: string,
+    offline = false
+  ): Promise<InstallerRunResult & { elapsed: number }> => {
     const startedAt = Date.now()
     return runInstaller(
       jarPath,
@@ -413,27 +419,36 @@ export async function installLoader(
       (ratio, message) => {
         installerRatio = Math.max(installerRatio, 0.94 + ratio * 0.055)
         emitInstaller(message)
-      }
+      },
+      offline
     ).then((r) => Object.assign(r, { elapsed: Date.now() - startedAt }))
   }
-  let result = await runIt(runJar)
+  let result = await runIt(runJar, canOffline)
 
-  // 秒退（<15s）基本是安装器文件本身坏了：旧版本用 AdmZip 原地重写安装器留下的坏缓存，
-  // 删掉缓存重新下载一次再跑，用户不用手动清缓存
+  // 离线模式跑不动（老安装器不认 --offline，或确实缺文件）就退回联网模式再试一次
+  if (!result.ok && canOffline) {
+    log.warn('安装器离线模式未成功，改用联网模式重试', String(result.code))
+    canOffline = false
+    result = await runIt(runJar)
+  }
+
+  // 秒退（<12s）且是安装器自检报错：多半是安装器缓存损坏，删掉重下再跑一次
   if (!result.ok && result.elapsed < 12_000 && /A problem installing was detected/i.test(result.output)) {
     log.warn('安装器秒退，判定安装器文件损坏，重新下载后重试')
     try {
       await fsp.rm(jar, { force: true }).catch(() => undefined)
-      if (runJar !== jar) await fsp.rm(runJar, { force: true }).catch(() => undefined)
       await fetchInstaller()
-      runJar = await prepareForgeInstaller(
+      const prep = await prepareForgeInstaller(
         jar,
         gameDir,
         mcVersion,
         (msg) => onProgress({ progress: 0.93, message: msg }),
         majorHint
       )
-      result = await runIt(runJar)
+      runJar = prep.jar
+      canOffline = prep.offline
+      result = await runIt(runJar, canOffline)
+      if (!result.ok && canOffline) result = await runIt(runJar)
     } catch (e) {
       log.warn('重新下载安装器失败', String(e))
     }

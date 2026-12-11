@@ -759,10 +759,16 @@ export async function downloadMultiPart(
   const probes = await Promise.all(
     input.map(async (u) => ({ url: u, ...(await probeRanges(u)) }))
   )
-  const usable = probes.filter((p) => p.ranged && p.total > 0)
+  let usable = probes.filter((p) => p.ranged && p.total > 0)
   if (!usable.length) return false
-  // 大小以「和期望值一致」的源为准，其次取多数派，避免某个镜像给错长度
-  let total = opts.expectedSize && usable.some((p) => p.total === opts.expectedSize) ? opts.expectedSize : 0
+  // 期望大小来自官方 json + sha1，是唯一可信的；镜像有时会给出错误的长度（甚至是错误页的大小），
+  // 一旦按它切片，最后合并必然大小不符，所以有期望值就只用期望值
+  let total = 0
+  if (opts.expectedSize) {
+    total = opts.expectedSize
+    const matched = usable.filter((p) => p.total === opts.expectedSize)
+    if (matched.length) usable = matched
+  }
   if (!total) {
     const counts = new Map<number, number>()
     for (const p of usable) counts.set(p.total, (counts.get(p.total) ?? 0) + 1)
@@ -851,14 +857,34 @@ export async function downloadMultiPart(
       })
       try {
         armStall()
-        const res = await fetch(url, {
-          headers: {
-            Range: `bytes=${start + done}-${end}`,
-            'User-Agent': UA,
-            'Accept-Encoding': 'identity'
-          },
-          signal: ctrl.signal
-        })
+        // 连接阶段单独兜一道硬超时：abort 偶尔不生效（连接卡在握手/DNS），
+        // 没有这道的话整个分段会永远停在这里，安装看上去就是「卡死」
+        let headerTimer: NodeJS.Timeout | undefined
+        let res: Awaited<ReturnType<typeof fetch>>
+        try {
+          res = await Promise.race([
+            fetch(url, {
+              headers: {
+                Range: `bytes=${start + done}-${end}`,
+                'User-Agent': UA,
+                'Accept-Encoding': 'identity'
+              },
+              signal: ctrl.signal
+            }),
+            new Promise<never>((_, rej) => {
+              headerTimer = setTimeout(() => {
+                try {
+                  ctrl.abort()
+                } catch {
+                  /* ignore */
+                }
+                rej(new Error('连接超时'))
+              }, 20_000)
+            })
+          ])
+        } finally {
+          if (headerTimer) clearTimeout(headerTimer)
+        }
         if (res.status === 416 && done >= len) return
         if (res.status === 416) throw new Error('Range 被拒绝')
         if (res.status === 429) throw new Error('HTTP 429')
@@ -891,6 +917,11 @@ export async function downloadMultiPart(
           pipeline(Readable.fromWeb(res.body as any), counter, ws),
           stalled
         ])
+        // 以落盘大小为准：连接中途被 abort/destroy 时，计数器可能比真实写盘多几个块，
+        // 直接信 done 会从错位的位置继续 Range，最后合并出来少一截
+        const onDisk = fs.existsSync(file) ? (await fsp.stat(file)).size : 0
+        done = Math.min(onDisk, len)
+        have[i] = done
         if (done === len) {
           noteSourceOk(url, Math.max(0, done - partBytes), Math.max(1, Date.now() - partAt))
           emit()
@@ -902,6 +933,9 @@ export async function downloadMultiPart(
         noteSourceFail(url)
         chanFails.set(url, (chanFails.get(url) ?? 0) + 1)
         if (/HTTP 429/.test(String(e))) slowDown()
+        // 失败后同样以磁盘为准，下一轮 Range 才不会跳过没写进去的字节
+        done = fs.existsSync(file) ? Math.min((await fsp.stat(file)).size, len) : 0
+        have[i] = done
       } finally {
         if (stallTimer) clearTimeout(stallTimer)
         if (watchdog) clearInterval(watchdog)
@@ -965,6 +999,42 @@ export async function downloadMultiPart(
  * 会校验 content-length，失败时换源重试；避免把半截 jar 当安装器用（那会报 Invalid or corrupt jarfile）
  */
 export async function downloadFile(
+  url: string | string[],
+  dest: string,
+  onProgress?: (received: number, total: number) => void,
+  expectedSize?: number,
+  deepZipValidation = false,
+  expectedSha1?: string
+): Promise<void> {
+  // 同一个目标文件在同一时刻只允许一个下载：并发安装（原版 + 加载器同时开工）时
+  // 两边会抢同一个 .part / .mp 目录，最后合并出半截文件
+  const key = path.resolve(dest)
+  const running = downloadFileInflight.get(key)
+  if (running) return running
+  const task = downloadFileOnce(url, dest, onProgress, expectedSize, deepZipValidation, expectedSha1)
+  // 兜底超时后就不再有人等它，先吞掉它后续可能的异常，避免 unhandledRejection
+  task.catch(() => undefined)
+  downloadFileInflight.set(key, task)
+  // 最后一道保险：再慢也不允许单个文件无限期占着队列（连接层已各自有超时，这里是兜底）
+  const budget = Math.max(180_000, Math.min(1_500_000, ((expectedSize ?? 20 * 1024 * 1024) / 1048576) * 30_000))
+  let timer: NodeJS.Timeout | undefined
+  const guard = new Promise<never>((_, rej) => {
+    timer = setTimeout(() => {
+      if (downloadFileInflight.get(key) === task) downloadFileInflight.delete(key)
+      rej(new Error(`下载超过 ${Math.round(budget / 1000)}s 仍未完成`))
+    }, budget)
+  })
+  try {
+    await Promise.race([task, guard])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (downloadFileInflight.get(key) === task) downloadFileInflight.delete(key)
+  }
+}
+
+const downloadFileInflight = new Map<string, Promise<void>>()
+
+async function downloadFileOnce(
   url: string | string[],
   dest: string,
   onProgress?: (received: number, total: number) => void,
@@ -1043,7 +1113,25 @@ export async function downloadFile(
       // 连接与响应头阶段也计入停滞超时，不能等收到第一个字节后才开始计时
       armStall(35_000)
       const singleAt = Date.now()
-      const res = await fetch(target, { headers, signal: ctrl.signal })
+      let headerTimer: NodeJS.Timeout | undefined
+      let res: Awaited<ReturnType<typeof fetch>>
+      try {
+        res = await Promise.race([
+          fetch(target, { headers, signal: ctrl.signal }),
+          new Promise<never>((_, rej) => {
+            headerTimer = setTimeout(() => {
+              try {
+                ctrl.abort()
+              } catch {
+                /* ignore */
+              }
+              rej(new Error('连接超时'))
+            }, 40_000)
+          })
+        ])
+      } finally {
+        if (headerTimer) clearTimeout(headerTimer)
+      }
       if (process.env.RGL_DEBUG_DOWNLOAD) {
         log.info(
           `下载响应 ${path.basename(dest)} 第${attempt + 1}次 start=${start} status=${res.status} ` +
@@ -1144,3 +1232,4 @@ export function assertZipReadable(file: string): void {
     if (!entry.isDirectory) entry.getData()
   }
 }
+

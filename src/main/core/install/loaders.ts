@@ -444,7 +444,8 @@ export async function runInstaller(
   gameDir: string,
   onLine?: (line: string) => void,
   majorHint?: number,
-  onProgress?: (ratio: number, message: string) => void
+  onProgress?: (ratio: number, message: string) => void,
+  offline = false
 ): Promise<InstallerRunResult> {
   const java = await pickJava(majorHint ?? 8)
   if (!java) throw new Error('未找到可用的 Java，无法运行安装器')
@@ -468,6 +469,9 @@ export async function runInstaller(
     '--installClient',
     gameDir
   ]
+  // 依赖库和客户端映射都已由启动器预置好时，用离线模式跑：
+  // 既不联网做连通性自检，也不会去 Mojang 重抓映射（国内这两步最常超时）
+  if (offline) args.push('--offline')
   log.info('运行安装器', java.path, args.join(' '))
   const runOnce = (): Promise<InstallerRunResult> =>
     new Promise((resolve) => {
@@ -530,10 +534,14 @@ export async function runInstaller(
 /**
  * Forge/NeoForge 安装器的 processor 里有一个 `DOWNLOAD_MOJMAPS --version <mc> --side client`，
  * 它会自己去 Mojang 抓客户端映射；国内这段链接经常连不上，或者被中途掐断，
- * 于是后面的 `MERGE_MAPPING` 直接报
- * `Right does not exist: ...\libraries\net\minecraft\client\<ver>\<ver>-mappings.txt`
- * 整个安装失败。这个 processor 带 `--skipIfExists`，所以只要我们把映射文件
- * 提前放到它期望的位置，它就会跳过下载，直接用它。
+ * 于是安装直接 `code 1`（DownloadMojmaps 抛 ConnectException），或者后面的 `MERGE_MAPPING` 报
+ * `Right does not exist: ...\libraries\net\minecraft\client\<ver>\<ver>-mappings.txt`。
+ *
+ * 处理方式：先用启动器自己的下载器把映射预置到它期望的位置，再让安装器以 `--offline` 运行。
+ * 离线模式下它既不联网做连通性自检，也不会去 Mojang 重抓映射，直接用磁盘上已有的文件。
+ * （安装器 jar 带签名，改 install_profile.json 会让它自检失败，所以不能改包。）
+ *
+ * 返回的 `offline` 表示可以按离线方式跑；为 true 时调用方先离线、失败再用联网参数重试。
  */
 export async function prepareForgeInstaller(
   installerJar: string,
@@ -541,11 +549,12 @@ export async function prepareForgeInstaller(
   mcVersion: string,
   onProgress?: (message: string) => void,
   _majorHint?: number
-): Promise<string> {
+): Promise<{ jar: string; offline: boolean }> {
+  let targets: { kind: 'client' | 'server'; version: string; dest: string }[] = []
   try {
-    const targets = findMojmapsTargets(installerJar, gameDir)
+    targets = findMojmapsTargets(installerJar, gameDir)
     for (const t of targets) {
-      if (fs.existsSync(t.dest)) continue
+      if (fs.existsSync(t.dest) && fs.statSync(t.dest).size > 0) continue
       const info = await findClientMappings(gameDir, mcVersion)
       if (!info) {
         log.warn('找不到客户端映射地址，交给安装器自己下载', t.dest)
@@ -560,7 +569,8 @@ export async function prepareForgeInstaller(
     // 预置失败不阻断：安装器自己还会尝试下载一次
     log.warn('预置客户端映射失败', String(e))
   }
-  return installerJar
+  const ready = targets.length > 0 && targets.every((t) => fs.existsSync(t.dest) && fs.statSync(t.dest).size > 0)
+  return { jar: installerJar, offline: ready }
 }
 
 /**
