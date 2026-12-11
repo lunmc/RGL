@@ -18,10 +18,18 @@ export interface Settings {
   windowHeight: number
   /** 是否全屏启动 */
   fullscreen: boolean
+  /** 启动游戏时启动器窗口怎么处理 */
+  launchWindowAction: 'keep' | 'minimize' | 'quit'
+  /** 关闭启动器时的默认行为 */
+  closeAction: 'quit' | 'tray'
+  /** 点关闭按钮时先弹窗询问（取消勾选后直接按 closeAction 处理） */
+  askOnClose: boolean
   /** 下载源 */
   downloadSource: 'official' | 'bmclapi'
   /** 下载并发数 */
   concurrency: number
+  /** 通用文件下载的保存目录（空 = 系统下载文件夹） */
+  downloadDir: string
   /** 界面语言 */
   language: 'zh-CN' | 'en-US'
   /** 是否启用手柄导航 */

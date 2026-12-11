@@ -38,7 +38,27 @@ const api = {
   app: {
     openPath: (p: string) => invoke<void>('app:openPath', p),
     openExternal: (url: string) => invoke<void>('app:openExternal', url),
-    paths: () => invoke<{ root: string; config: string; defaultGameDir: string }>('app:paths')
+    paths: () => invoke<{ root: string; config: string; defaultGameDir: string }>('app:paths'),
+    minimizeToTray: () => invoke<boolean>('app:minimize-to-tray'),
+    quit: () => invoke<boolean>('app:quit'),
+    show: () => invoke<boolean>('app:show'),
+    closeChoice: (action: 'quit' | 'tray', remember: boolean) =>
+      invoke<boolean>('app:close-choice', { action, remember }),
+    /** 主进程拦截窗口关闭时通知界面弹选择框 */
+    onCloseRequest: (cb: (defaultAction: 'quit' | 'tray') => void) => {
+      const h = (_e: unknown, a: 'quit' | 'tray'): void => cb(a)
+      ipcRenderer.on('app:close-request', h)
+      return () => {
+        ipcRenderer.removeListener('app:close-request', h)
+      }
+    }
+  },
+  /** 通用文件下载（http/https/磁力），进度走左下角下载面板 */
+  download: {
+    defaultDir: () => invoke<string>('download:default-dir'),
+    file: (p: { url: string; dir?: string }) =>
+      invoke<{ taskId: string; dir: string }>('download:file', p),
+    cancel: (taskId: string) => invoke<boolean>('download:cancel', taskId)
   },
   update: {
     check: (force = false) => invoke<UpdateInfo>('update:check', force),
@@ -55,8 +75,8 @@ const api = {
   versions: {
     manifest: () => invoke<{ latest: { release: string; snapshot: string }; versions: { id: string; type: string; url: string; time: string; releaseTime: string }[] }>('versions:list-manifest'),
     installed: () => invoke<InstalledVersion[]>('versions:list-installed'),
-    installVanilla: (id: string) => invoke<string>('versions:install-vanilla', id),
-    installLoader: (p: { mc: string; loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; loaderVersion: string }) =>
+    installVanilla: (id: string, name?: string) => invoke<string>('versions:install-vanilla', id, name),
+    installLoader: (p: { mc: string; loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; loaderVersion: string; name?: string }) =>
       invoke<string>('versions:install-loader', p),
     loaderVersions: (p: { loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; mc: string }) =>
       invoke<{ version: string; stable: boolean }[]>('versions:loader-versions', p),
@@ -69,12 +89,13 @@ const api = {
     repair: (id: string) => invoke<string>('versions:repair', id),
     optifineVersions: (mc: string) =>
       invoke<{ type: string; patch: string; filename: string; preview: boolean }[]>('versions:optifine-versions', mc),
-    installOptifine: (p: { mc: string; type: string; patch: string; filename: string }) =>
+    installOptifine: (p: { mc: string; type: string; patch: string; filename: string; name?: string }) =>
       invoke<string>('versions:install-optifine', p),
     installForge: (p: {
       mc: string
       loaderVersion: string
       optifine: { type: string; patch: string; filename: string } | null
+      name?: string
     }) => invoke<{ versionId: string; optifine: boolean }>('versions:install-forge', p),
     installOptifineMod: (p: {
       mc: string
@@ -106,6 +127,7 @@ const api = {
       loaderVersion: string
       companion: 'fabric-api' | 'qfapi' | null
       companionVersionId: string | null
+      name?: string
     }) => invoke<string>('versions:install-loader-with-companion', p),
     labymodDownload: () => invoke<boolean>('versions:labymod-download'),
     labymodVersions: (p: { mc: string }) =>
@@ -113,7 +135,7 @@ const api = {
         'versions:labymod-versions',
         p
       ),
-    installLabyMod: (p: { mc: string; channel: 'production' | 'snapshot' }) =>
+    installLabyMod: (p: { mc: string; channel: 'production' | 'snapshot'; name?: string }) =>
       invoke<string>('versions:install-labymod', p)
   },
   accounts: {

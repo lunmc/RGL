@@ -45,7 +45,7 @@ import { pollDeviceCode, refreshMicrosoft, startDeviceCode } from './core/auth/m
 import { yggdrasilLogin, probeServer } from './core/auth/yggdrasil'
 import { liveInteractiveLogin } from './core/auth/microsoft-live'
 import { buildLaunchCommand, killGame, launch } from './core/launch'
-import { contentDirFor, isolationInfo, setIsolated } from './core/instance'
+import { contentDirFor, isolationInfo, renameInstance, setIsolated } from './core/instance'
 import { deleteMod, listMods, modsDirFor, toggleMod } from './core/mods'
 import { downloadVersionTo, installWithDependencies, listProjectVersions, searchProjects } from './core/modrinth'
 import { defaultExportName, exportInstance, importPack, probePack, type ExportFormat } from './core/packio'
@@ -55,6 +55,8 @@ import { cfFileUrls, getCfProject, parseCurseRef, pickCfFile, searchCfMods } fro
 import { backupSave, deleteSave, listSaves, savesDir } from './core/saves'
 import { closeHid, hidAvailable, listHidDevices, openHid, readHid } from './core/gamepad-hid'
 import { Downloader, downloadConcurrency, downloadFile } from './core/downloader'
+import { applyLaunchWindowAction, hideToTray, quitApp, showMain } from './window'
+import { cancelFileDownload, defaultDownloadDir, downloadAny } from './core/filedl'
 
 function send(channel: string, payload: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -227,6 +229,47 @@ export function registerIpc(): void {
     if (!/^https?:\/\//.test(url)) return
     await shell.openExternal(url)
   })
+  /* ------------------------ 窗口 / 托盘 / 退出 ------------------------ */
+  // 关闭弹窗里的选择：记住时写回设置，下次点 X 直接按它处理
+  ipcMain.handle('app:close-choice', (_e, p: { action: 'quit' | 'tray'; remember: boolean }) => {
+    if (p.remember) store.patchSettings({ closeAction: p.action, askOnClose: false })
+    if (p.action === 'tray') hideToTray()
+    else quitApp()
+    return true
+  })
+  ipcMain.handle('app:minimize-to-tray', () => {
+    hideToTray()
+    return true
+  })
+  ipcMain.handle('app:quit', () => {
+    quitApp()
+    return true
+  })
+  ipcMain.handle('app:show', () => {
+    showMain()
+    return true
+  })
+
+  /* --------------------------- 通用文件下载 --------------------------- */
+  ipcMain.handle('download:default-dir', () => store.settings.downloadDir || defaultDownloadDir())
+  ipcMain.handle('download:file', (_e, p: { url: string; dir?: string }) => {
+    const taskId = `file-${++taskSeq}`
+    const dir = p.dir || store.settings.downloadDir || defaultDownloadDir()
+    runTask(taskId, async (report) => {
+      const saved = await downloadAny(taskId, p.url, dir, (u) =>
+        report({
+          progress: u.percent,
+          message: u.message,
+          speed: u.speed,
+          active: u.active
+        })
+      )
+      log.info('文件下载完成', saved)
+      return { file: saved }
+    })
+    return { taskId, dir }
+  })
+  ipcMain.handle('download:cancel', (_e, taskId: string) => cancelFileDownload(taskId))
 
   /* --------------------------------- 更新 --------------------------------- */
   ipcMain.handle('update:check', (_e, force: boolean) => checkUpdate(Boolean(force)))
@@ -275,25 +318,27 @@ export function registerIpc(): void {
   ipcMain.handle('versions:list-installed', (): InstalledVersion[] => {
     return listInstalledVersions(store.settings.gameDir)
   })
-  ipcMain.handle('versions:install-vanilla', (_e, versionId: string) => {
+  ipcMain.handle('versions:install-vanilla', (_e, versionId: string, name?: string) => {
     const taskId = `install-${++taskSeq}`
     runTask(taskId, async (report) => {
       const r = await installVanilla(store.settings.gameDir, versionId, (p) => report({ ...p }))
-      await applyIsolationDefault(r.versionId)
-      return { versionId: r.versionId }
+      const vid = name && name !== r.versionId ? await renameInstance(r.versionId, name) : r.versionId
+      await applyIsolationDefault(vid)
+      return { versionId: vid }
     })
     return taskId
   })
   ipcMain.handle(
     'versions:install-loader',
-    (_e, p: { mc: string; loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; loaderVersion: string }) => {
+    (_e, p: { mc: string; loader: 'fabric' | 'quilt' | 'forge' | 'neoforge'; loaderVersion: string; name?: string }) => {
       const taskId = `loader-${++taskSeq}`
       runTask(taskId, async (report) => {
         const r = await installLoader(store.settings.gameDir, p.mc, p.loader, p.loaderVersion, (x) =>
           report({ ...x })
         )
-        await applyIsolationDefault(r.versionId)
-        return { versionId: r.versionId }
+        const vid = p.name && p.name !== r.versionId ? await renameInstance(r.versionId, p.name) : r.versionId
+        await applyIsolationDefault(vid)
+        return { versionId: vid }
       })
       return taskId
     }
@@ -332,6 +377,7 @@ export function registerIpc(): void {
         mc: string
         loaderVersion: string
         optifine: { type: string; patch: string; filename: string } | null
+        name?: string
       }
     ) => {
       const taskId = `forge-${++taskSeq}`
@@ -344,8 +390,9 @@ export function registerIpc(): void {
           (x) => report({ ...x }),
           applyIsolationDefault
         )
-        await applyIsolationDefault(r.versionId)
-        return { versionId: r.versionId, optifine: Boolean(r.optifineFile) }
+        const vid = p.name && p.name !== r.versionId ? await renameInstance(r.versionId, p.name) : r.versionId
+        await applyIsolationDefault(vid)
+        return { versionId: vid, optifine: Boolean(r.optifineFile) }
       })
       return taskId
     }
@@ -372,12 +419,13 @@ export function registerIpc(): void {
       return taskId
     }
   )
-  ipcMain.handle('versions:install-optifine', (_e, p: { mc: string; type: string; patch: string; filename: string }) => {
+  ipcMain.handle('versions:install-optifine', (_e, p: { mc: string; type: string; patch: string; filename: string; name?: string }) => {
     const taskId = `optifine-${++taskSeq}`
     runTask(taskId, async (report) => {
       const r = await installOptifineVersion(store.settings.gameDir, p.mc, p, (x) => report({ ...x }))
-      await applyIsolationDefault(r.versionId)
-      return { versionId: r.versionId }
+      const vid = p.name && p.name !== r.versionId ? await renameInstance(r.versionId, p.name) : r.versionId
+      await applyIsolationDefault(vid)
+      return { versionId: vid }
     })
     return taskId
   })
@@ -398,6 +446,7 @@ export function registerIpc(): void {
         loaderVersion: string
         companion: CompanionKind | null
         companionVersionId: string | null
+        name?: string
       }
     ) => {
       const taskId = `loader-${++taskSeq}`
@@ -412,8 +461,9 @@ export function registerIpc(): void {
           (x) => report({ ...x }),
           applyIsolationDefault
         )
-        await applyIsolationDefault(r.versionId)
-        return { versionId: r.versionId, companion: r.companionVersion }
+        const vid = p.name && p.name !== r.versionId ? await renameInstance(r.versionId, p.name) : r.versionId
+        await applyIsolationDefault(vid)
+        return { versionId: vid, companion: r.companionVersion }
       })
       return taskId
     }
@@ -425,12 +475,13 @@ export function registerIpc(): void {
   ipcMain.handle('versions:labymod-versions', async (_e, p: { mc: string }) => listLabyModBuilds(p.mc))
   ipcMain.handle(
     'versions:install-labymod',
-    (_e, p: { mc: string; channel: 'production' | 'snapshot' }) => {
+    (_e, p: { mc: string; channel: 'production' | 'snapshot'; name?: string }) => {
       const taskId = `labymod-${++taskSeq}`
       runTask(taskId, async (report) => {
         const r = await installLabyMod(store.settings.gameDir, p.mc, p.channel, (x) => report({ ...x }))
-        await applyIsolationDefault(r.versionId)
-        return r
+        const vid = p.name && p.name !== r.versionId ? await renameInstance(r.versionId, p.name) : r.versionId
+        await applyIsolationDefault(vid)
+        return { ...r, versionId: vid }
       })
       return taskId
     }
@@ -545,6 +596,8 @@ export function registerIpc(): void {
     sink.push({ stream: 'launcher', time: Date.now(), text: '正在准备启动…' })
     try {
       const r = await launch({ versionId: opts.versionId, gameDir, account, options: opts, instanceDir }, sink.push)
+      // 按设置处理启动器窗口：保持不变 / 最小化 / 彻底关闭
+      applyLaunchWindowAction()
       return { pid: r.pid, instanceDir }
     } catch (e) {
       sink.stop()

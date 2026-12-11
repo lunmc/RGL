@@ -211,6 +211,56 @@ export async function ensureAllInstances(): Promise<void> {
   }
 }
 
+/** 实例名只允许英文、数字、- 和 _（文件夹名和版本号完全一致） */
+export const INSTANCE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+/**
+ * 重命名实例：文件夹、json、jar 一起改名，json 里的 id 同步，
+ * 隔离/内容目录配置也跟过去。目标已存在时直接报错，不做覆盖。
+ */
+export async function renameInstance(fromId: string, toId: string): Promise<string> {
+  if (fromId === toId) return toId
+  if (!INSTANCE_NAME_RE.test(toId)) throw new Error('实例名只能用英文、数字、- 和 _')
+  const s = store.settings
+  const root = gamePaths(s.gameDir).versions
+  const from = path.join(root, fromId)
+  const to = path.join(root, toId)
+  if (!fs.existsSync(from)) throw new Error(`实例不存在：${fromId}`)
+  if (fs.existsSync(to)) throw new Error(`实例名已被占用：${toId}`)
+
+  await fsp.rename(from, to)
+  // json / jar 文件名跟着版本号走
+  for (const ext of ['json', 'jar']) {
+    const oldFile = path.join(to, `${fromId}.${ext}`)
+    const newFile = path.join(to, `${toId}.${ext}`)
+    if (fs.existsSync(oldFile)) await fsp.rename(oldFile, newFile)
+  }
+  const jsonPath = path.join(to, `${toId}.json`)
+  if (fs.existsSync(jsonPath)) {
+    try {
+      const data = JSON.parse(await fsp.readFile(jsonPath, 'utf8'))
+      data.id = toId
+      await fsp.writeFile(jsonPath, JSON.stringify(data, null, 2), 'utf8')
+    } catch (e) {
+      log.warn(`重命名实例 ${fromId} -> ${toId}：改写 json 失败`, String(e))
+    }
+  }
+
+  const isolated = { ...(s.isolatedInstances ?? {}) }
+  if (isolated[fromId] !== undefined) {
+    isolated[toId] = isolated[fromId]
+    delete isolated[fromId]
+  }
+  const instanceDirs = { ...(s.instanceDirs ?? {}) }
+  if (instanceDirs[fromId]) {
+    instanceDirs[toId] = path.join(root, toId)
+    delete instanceDirs[fromId]
+  }
+  store.patchSettings({ isolatedInstances: isolated, instanceDirs })
+  log.info(`实例已重命名：${fromId} -> ${toId}`)
+  return toId
+}
+
 /** 当前版本的隔离状态与内容目录 */
 export function isolationInfo(versionId: string): { isolated: boolean; custom: boolean; dir: string } {
   const isolated = store.settings.isolatedInstances?.[versionId] !== false

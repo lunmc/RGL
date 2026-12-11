@@ -5,6 +5,7 @@ import { SelectMenu } from './components/SelectMenu'
 import { PadLegend } from './components/PadHints'
 import { PackDrop } from './components/PackDrop'
 import { UpdatePrompt } from './components/UpdatePrompt'
+import { ClosePrompt } from './components/ClosePrompt'
 import { useApp } from './state/store'
 import { gamepad } from './gamepad/GamepadService'
 import { activateFocused, cancelAdjust, endAdjust, focusFirst, moveFocus, overlayOpen } from './gamepad/navigation'
@@ -172,6 +173,7 @@ export default function App() {
       <TaskPanel />
       <PackDrop />
       <UpdatePrompt />
+      <ClosePrompt />
       <Toasts />
       <SelectMenu />
       <PadLegend />

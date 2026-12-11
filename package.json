@@ -1,6 +1,6 @@
 {
   "name": "rgl-launcher",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "description": "RGL（Rastar Group Launcher）— 多平台 Minecraft 启动器（手柄原生支持 / 多账号 / 整合包与模组管理）",
   "main": "./out/main/index.js",
   "author": "RGL Project",
@@ -17,7 +17,8 @@
     "dist:linux": "npm run build && electron-builder --linux"
   },
   "dependencies": {
-    "adm-zip": "^0.5.16"
+    "adm-zip": "^0.5.16",
+    "webtorrent": "^1.9.7"
   },
   "optionalDependencies": {
     "node-hid": "^3.1.0"

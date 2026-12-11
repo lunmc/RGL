@@ -13,6 +13,8 @@ export function SettingsPage() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null)
   const [checking, setChecking] = useState(false)
   const [confirm, setConfirm] = useState<UpdateInfo | null>(null)
+  const [dlUrl, setDlUrl] = useState('')
+  const [dlDir, setDlDir] = useState('')
 
   useEffect(() => {
     window.rgl.app.paths().then(setPaths).catch(() => undefined)
@@ -23,6 +25,10 @@ export function SettingsPage() {
     window.rgl.update
       .check(false)
       .then(setUpdate)
+      .catch(() => undefined)
+    window.rgl.download
+      .defaultDir()
+      .then(setDlDir)
       .catch(() => undefined)
   }, [])
 
@@ -202,23 +208,40 @@ export function SettingsPage() {
             </Field>
           </div>
           <Switch on={settings.fullscreen} onChange={(v) => patch({ fullscreen: v })} label="以全屏启动游戏" />
+          <Field label="启动游戏时">
+            <select
+              data-focusable="true"
+              className="select"
+              value={settings.launchWindowAction}
+              onChange={(e) => patch({ launchWindowAction: e.target.value as 'keep' | 'minimize' | 'quit' })}
+            >
+              <option value="keep">启动游戏时启动器保持不变</option>
+              <option value="minimize">启动游戏时启动器最小化</option>
+              <option value="quit">启动时彻底关闭启动器</option>
+            </select>
+          </Field>
+          <Field label="关闭启动器时">
+            <select
+              data-focusable="true"
+              className="select"
+              value={settings.closeAction}
+              onChange={(e) => patch({ closeAction: e.target.value as 'quit' | 'tray' })}
+            >
+              <option value="quit">彻底关闭启动器</option>
+              <option value="tray">最小化启动器（托盘）</option>
+            </select>
+          </Field>
+          <Switch
+            on={settings.askOnClose}
+            onChange={(v) => patch({ askOnClose: v })}
+            label="点关闭按钮时先弹窗询问"
+          />
         </div>
       </div>
 
       <div className="card" style={{ marginTop: 14 }}>
-        <div className="card-title">下载与内容源</div>
+        <div className="card-title">下载</div>
         <div className="grid cols-2">
-          <Field label="版本/资源下载源">
-            <select
-              data-focusable="true"
-              className="select"
-              value={settings.downloadSource}
-              onChange={(e) => patch({ downloadSource: e.target.value as 'official' | 'bmclapi' })}
-            >
-              <option value="bmclapi">自动镜像（BMCLAPI / HKMC / FastMirror 按实测速度选）</option>
-              <option value="official">仅 Mojang 官方源</option>
-            </select>
-          </Field>
           <Field label={`下载并发数：${settings.concurrency}（越高越快，被限流时会自动降）`}>
             <input
               data-focusable="true"
@@ -231,6 +254,75 @@ export function SettingsPage() {
               style={{ width: '100%', accentColor: '#4ade80' }}
             />
           </Field>
+          <Field label="文件下载保存目录（留空 = 系统下载文件夹）">
+            <div className="row" style={{ gap: 8 }}>
+              <input className="input mono ellipsis" value={dlDir || '系统下载文件夹'} readOnly />
+              <Btn
+                size="sm"
+                icon="folder"
+                onClick={async () => {
+                  const dir = await window.rgl.settings.pickDir()
+                  if (dir) {
+                    setDlDir(dir)
+                    await patch({ downloadDir: dir })
+                  }
+                }}
+              >
+                选择
+              </Btn>
+              <Btn size="sm" variant="ghost" onClick={() => window.rgl.app.openPath(dlDir || paths?.root || '.')}>
+                打开
+              </Btn>
+            </div>
+          </Field>
+        </div>
+        <Field label="文件下载（支持 http / https / 磁力链接）">
+          <div className="row" style={{ gap: 8 }}>
+            <input
+              data-focusable="true"
+              className="input"
+              placeholder="https://example.com/file.zip 或 magnet:?xt=urn:btih:…"
+              value={dlUrl}
+              onChange={(e) => setDlUrl(e.target.value)}
+            />
+            <Btn
+              variant="primary"
+              icon="download"
+              disabled={!dlUrl.trim()}
+              onClick={async () => {
+                try {
+                  const r = await window.rgl.download.file({ url: dlUrl.trim(), dir: dlDir || undefined })
+                  toast(`已开始下载到 ${r.dir}`, 'success')
+                } catch (e) {
+                  toast(String(e).replace(/^Error:\s*/, ''), 'error')
+                }
+              }}
+            >
+              开始下载
+            </Btn>
+          </div>
+        </Field>
+        <div className="hint-text" style={{ marginTop: 8 }}>
+          大文件会自动切片、多通道并行（并发数取上面的设置），下完自动合并校验大小；
+          进度在左下角下载面板里，展开能看到每个切片/连接走的是哪个源和真实速度。磁力链接走 BT，节点越多越快。
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="card-title">内容源</div>
+        <Field label="版本/资源下载源">
+          <select
+            data-focusable="true"
+            className="select"
+            value={settings.downloadSource}
+            onChange={(e) => patch({ downloadSource: e.target.value as 'official' | 'bmclapi' })}
+          >
+            <option value="bmclapi">自动镜像（BMCLAPI / HKMC / FastMirror 按实测速度选）</option>
+            <option value="official">仅 Mojang 官方源</option>
+          </select>
+        </Field>
+        <div className="hint-text" style={{ marginTop: 8 }}>
+          模组与整合包的搜索、详情、文件列表统一走 MCIM 镜像；镜像不可用时自动直连 Modrinth / CurseForge 官方。
         </div>
       </div>
 
@@ -290,7 +382,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.18'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.19'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"

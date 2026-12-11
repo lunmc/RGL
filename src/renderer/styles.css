@@ -1325,17 +1325,24 @@ input:focus {
   font-size: 12px;
 }
 .about-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  align-items: start;
+}
+@media (max-width: 1180px) {
+  .about-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .about-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
   padding: 8px 10px;
   border-radius: 10px;
+  min-width: 0;
 }
 .about-row:hover {
   background: rgba(255, 255, 255, 0.03);
@@ -1356,6 +1363,8 @@ input:focus {
   display: flex;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* --------------------------------- 更新 ---------------------------------- */

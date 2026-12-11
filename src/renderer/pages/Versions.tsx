@@ -253,6 +253,17 @@ export function VersionsPage() {
   const [expSaves, setExpSaves] = useState(false)
   const [expBusy, setExpBusy] = useState(false)
 
+  /** 安装前确认：可改实例名（文件夹名同步） */
+  const [ask, setAsk] = useState<{ title: string; name: string; run: (name: string) => Promise<void> } | null>(null)
+  const [askName, setAskName] = useState('')
+  const [askErr, setAskErr] = useState('')
+
+  const openAsk = (v: { title: string; name: string; run: (name: string) => Promise<void> }): void => {
+    setAsk(v)
+    setAskName(v.name)
+    setAskErr('')
+  }
+
   /* 被实例继承的基础版本默认折叠，避免「装一个 Forge 出现两个版本」 */
   const [showBases, setShowBases] = useState(() => localStorage.getItem('rgl.showBases') === '1')
   const { playable, bases } = useMemo(() => splitBaseVersions(versions), [versions])
@@ -439,10 +450,14 @@ export function VersionsPage() {
     return versions.find((v) => v.id.startsWith(`${mc}-${kind}`))
   }
 
-  const installVanilla = async (mc: string): Promise<void> => {
+  const installVanilla = async (mc: string, name?: string): Promise<void> => {
+    if (name === undefined) {
+      openAsk({ title: `安装原版 ${mc}`, name: mc, run: (n) => installVanilla(mc, n) })
+      return
+    }
     try {
-      await window.rgl.versions.installVanilla(mc)
-      toast(`已开始安装 ${mc}`, 'success')
+      await window.rgl.versions.installVanilla(mc, name)
+      toast(`已开始安装 ${name}`, 'success')
     } catch (e) {
       toast(String(e), 'error')
     }
@@ -452,29 +467,49 @@ export function VersionsPage() {
     mc: string,
     loader: 'forge' | 'neoforge' | 'fabric' | 'quilt',
     v: string,
-    optifine: OptiBuild | null = null
+    optifine: OptiBuild | null = null,
+    name?: string
   ): Promise<void> => {
+    if (name === undefined) {
+      const label =
+        loader === 'forge' ? 'Forge' : loader === 'neoforge' ? 'NeoForge' : loader === 'fabric' ? 'Fabric' : 'Quilt'
+      openAsk({
+        title: `安装 ${label} ${v}`,
+        name: `${mc}-${loader}-${v}`,
+        run: (n) => installLoader(mc, loader, v, optifine, n)
+      })
+      return
+    }
     try {
       if (loader === 'forge' && optifine) {
         await window.rgl.versions.installForge({
           mc,
           loaderVersion: v,
-          optifine: { type: optifine.type, patch: optifine.patch, filename: optifine.filename }
+          optifine: { type: optifine.type, patch: optifine.patch, filename: optifine.filename },
+          name
         })
-        toast(`已开始安装 Forge ${v} + OptiFine ${optifine.type}_${optifine.patch}（${mc}）`, 'success')
+        toast(`已开始安装 ${name}（Forge ${v} + OptiFine ${optifine.type}_${optifine.patch}）`, 'success')
         return
       }
-      await window.rgl.versions.installLoader({ mc, loader, loaderVersion: v })
-      toast(`已开始安装 ${loader} ${v}（${mc}）`, 'success')
+      await window.rgl.versions.installLoader({ mc, loader, loaderVersion: v, name })
+      toast(`已开始安装 ${name}`, 'success')
     } catch (e) {
       toast(String(e), 'error')
     }
   }
 
-  const installOptifine = async (mc: string, b: OptiBuild): Promise<void> => {
+  const installOptifine = async (mc: string, b: OptiBuild, name?: string): Promise<void> => {
+    if (name === undefined) {
+      openAsk({
+        title: `安装 OptiFine ${b.type}_${b.patch}`,
+        name: `${mc}-OptiFine_${b.type}_${b.patch}`,
+        run: (n) => installOptifine(mc, b, n)
+      })
+      return
+    }
     try {
-      await window.rgl.versions.installOptifine({ mc, type: b.type, patch: b.patch, filename: b.filename })
-      toast(`已开始安装 OptiFine ${b.type}_${b.patch}`, 'success')
+      await window.rgl.versions.installOptifine({ mc, type: b.type, patch: b.patch, filename: b.filename, name })
+      toast(`已开始安装 ${name}`, 'success')
     } catch (e) {
       toast(String(e), 'error')
     }
@@ -485,18 +520,28 @@ export function VersionsPage() {
     loader: 'fabric' | 'quilt',
     loaderVersion: string,
     companion: CompanionKind | null,
-    companionVersionId: string | null
+    companionVersionId: string | null,
+    name?: string
   ): Promise<void> => {
+    if (name === undefined) {
+      openAsk({
+        title: `安装 ${loader === 'fabric' ? 'Fabric' : 'Quilt'} ${loaderVersion}`,
+        name: `${mc}-${loader}-${loaderVersion}`,
+        run: (n) => installWithCompanion(mc, loader, loaderVersion, companion, companionVersionId, n)
+      })
+      return
+    }
     try {
       await window.rgl.versions.installLoaderWithCompanion({
         mc,
         loader,
         loaderVersion,
         companion,
-        companionVersionId
+        companionVersionId,
+        name
       })
       const extra = companion ? ` + ${COMPANION_DEFS[companion].label}` : ''
-      toast(`已开始安装 ${loader} ${loaderVersion}${extra}（${mc}）`, 'success')
+      toast(`已开始安装 ${name}${extra}`, 'success')
     } catch (e) {
       toast(String(e), 'error')
     }
@@ -504,11 +549,20 @@ export function VersionsPage() {
 
   const installLabyModBuild = async (
     mc: string,
-    b: { channel: 'production' | 'snapshot'; label: string }
+    b: { channel: 'production' | 'snapshot'; label: string; version?: string },
+    name?: string
   ): Promise<void> => {
+    if (name === undefined) {
+      openAsk({
+        title: `安装 LabyMod ${b.label}`,
+        name: `LabyMod-${b.version ?? b.channel}-${mc}`,
+        run: (n) => installLabyModBuild(mc, b, n)
+      })
+      return
+    }
     try {
-      await window.rgl.versions.installLabyMod({ mc, channel: b.channel })
-      toast(`已开始安装 LabyMod ${b.label}（${mc}）`, 'success')
+      await window.rgl.versions.installLabyMod({ mc, channel: b.channel, name })
+      toast(`已开始安装 ${name}`, 'success')
     } catch (e) {
       toast(String(e), 'error')
     }
@@ -1098,6 +1152,66 @@ export function VersionsPage() {
               }
             >
               {impBusy ? '导入中…' : '开始导入'}
+            </Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* ----------------------------- 安装确认（可改实例名） ----------------------------- */}
+      {ask && (
+        <Modal title={ask.title} onClose={() => setAsk(null)}>
+          <div className="hint-text" style={{ marginBottom: 12 }}>
+            实例文件夹名与版本名一致：<span className="mono">{`{游戏目录}/versions/${askName || '…'}`}</span>
+            <br />
+            改名后实例里的模组、存档、配置都在新文件夹下，互不影响。
+          </div>
+          <Field label="实例名（仅字母、数字、- 和 _）">
+            <input
+              data-focusable="true"
+              className="input"
+              value={askName}
+              autoFocus
+              onChange={(e) => {
+                setAskName(e.target.value)
+                setAskErr('')
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  const name = askName.trim()
+                  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+                    setAskErr('只能使用英文字母、数字、- 和 _（不能有空格或中文）')
+                    return
+                  }
+                  setAsk(null)
+                  void ask.run(name)
+                }
+              }}
+            />
+          </Field>
+          {askErr && (
+            <div className="hint-text" style={{ color: 'var(--danger, #f87171)', marginTop: 6 }}>
+              {askErr}
+            </div>
+          )}
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 10, marginTop: 16 }}>
+            <Btn variant="ghost" onClick={() => setAsk(null)}>
+              取消
+            </Btn>
+            <Btn
+              variant="primary"
+              icon="download"
+              onClick={() => {
+                const name = askName.trim()
+                if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+                  setAskErr('只能使用英文字母、数字、- 和 _（不能有空格或中文）')
+                  return
+                }
+                setAsk(null)
+                void ask.run(name)
+              }}
+            >
+              开始安装
             </Btn>
           </div>
         </Modal>

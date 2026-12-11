@@ -11,6 +11,7 @@ import { ensureDir } from './paths'
 import { ensureAllInstances, isolationInfo, setIsolated } from './core/instance'
 import { flattenAll, flattenVersion } from './core/flatten'
 import { migrateGameDirIfNeeded, migrateLegacyLauncherData, setupPortableUserData } from './portable'
+import { hideToTray, isQuitting, setMainWindow } from './window'
 
 const isDev = !app.isPackaged
 
@@ -45,8 +46,31 @@ function createWindow(): void {
     }
   })
 
-  mainWindow.on('ready-to-show', () => {
-    mainWindow?.show()
+  setMainWindow(mainWindow)
+  mainWindow.on('closed', () => setMainWindow(null))
+
+  // 关闭按钮：先询问（默认），或按设置直接彻底关闭 / 最小化到托盘
+  mainWindow.on('close', (e) => {
+    if (isQuitting()) return
+    const s = store.settings
+    if (s.askOnClose) {
+      e.preventDefault()
+      mainWindow?.webContents.send('app:close-request', s.closeAction)
+      return
+    }
+    if (s.closeAction === 'tray') {
+      e.preventDefault()
+      hideToTray()
+    }
+  })
+
+  mainWindow.on('ready-to-show', () => {    mainWindow?.show()
+    // 截图模式：RGL_SHOT_CLOSE=1 用来验证「关闭启动器」选择框
+    if (process.env.RGL_SHOT_CLOSE) {
+      setTimeout(() => {
+        mainWindow?.webContents.send('app:close-request', store.settings.closeAction)
+      }, 4200)
+    }
     // 无头截图（UI 回归检查用）：RGL_SCREENSHOT=<png 路径> electron .
     const shot = process.env.RGL_SCREENSHOT
     if (shot) {
@@ -201,6 +225,11 @@ function createWindow(): void {
               log.warn('SHOT_EVAL 失败', String(e))
             }
             await new Promise((r) => setTimeout(r, 1200))
+          }
+          // 长任务测试（安装/下载）：只跑 eval，不截图也不退出，外部轮询结果
+          if (process.env.RGL_SHOT_KEEP) {
+            log.info('SHOT_KEEP 模式：保持运行')
+            return
           }
           const image = await mainWindow!.webContents.capturePage()
           fs.writeFileSync(shot, image.toPNG())
