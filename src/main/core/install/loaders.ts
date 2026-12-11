@@ -522,23 +522,129 @@ export async function runInstaller(
 }
 
 /**
- * Forge/NeoForge 安装器的 processor 会自己去 Mojang 抓客户端映射（DownloadMojmaps），
- * 国内这段链接经常连不上，整个安装就挂在这一步。这里提前用启动器自己的下载器
- * （镜像 + 校验）把映射文件放到安装器期望的位置，再给该 processor 加上
- * `--skipIfExists`，让它直接用本地文件。
+ * Forge/NeoForge 安装器的 processor 里有一个 `DOWNLOAD_MOJMAPS --version <mc> --side client`，
+ * 它会自己去 Mojang 抓客户端映射；国内这段链接经常连不上，或者被中途掐断，
+ * 于是后面的 `MERGE_MAPPING` 直接报
+ * `Right does not exist: ...\libraries\net\minecraft\client\<ver>\<ver>-mappings.txt`
+ * 整个安装失败。这个 processor 带 `--skipIfExists`，所以只要我们把映射文件
+ * 提前放到它期望的位置，它就会跳过下载，直接用它。
  */
 export async function prepareForgeInstaller(
   installerJar: string,
-  _gameDir: string,
-  _mcVersion: string,
-  _onProgress?: (message: string) => void,
+  gameDir: string,
+  mcVersion: string,
+  onProgress?: (message: string) => void,
   _majorHint?: number
 ): Promise<string> {
-  // 这里曾经把安装器里的 DOWNLOAD_MOJMAPS 加上 --skipIfExists 复用预下载的映射文件，
-  // 但 1.19.x 的 installertools 不认这个参数：改完安装器 2 秒内直接
-  // "A problem installing was detected, install cannot continue"（1.19.2-43.4.6 实测必现）。
-  // 现在不改安装器：依赖库由 prefetch 预取，Mojang 映射交给安装器自己下（已强制 IPv4 并关 keep-alive）。
+  try {
+    const targets = findMojmapsTargets(installerJar, gameDir)
+    for (const t of targets) {
+      if (fs.existsSync(t.dest)) continue
+      const info = await findClientMappings(gameDir, mcVersion)
+      if (!info) {
+        log.warn('找不到客户端映射地址，交给安装器自己下载', t.dest)
+        continue
+      }
+      onProgress?.(`预下载客户端映射（${t.kind} ${t.version}）`)
+      await ensureDir(path.dirname(t.dest))
+      await downloadFile(info.url, t.dest, undefined, info.size, false, info.sha1)
+      log.info('已预置客户端映射', path.basename(t.dest), `${((info.size ?? 0) / 1048576).toFixed(1)}MB`)
+    }
+  } catch (e) {
+    // 预置失败不阻断：安装器自己还会尝试下载一次
+    log.warn('预置客户端映射失败', String(e))
+  }
   return installerJar
+}
+
+/**
+ * 从安装器的 install_profile.json 里找出 `[net.minecraft:client:<ver>:mappings@txt]`
+ * 这类坐标，换算成 libraries 下的真实落盘路径。
+ */
+function findMojmapsTargets(
+  installerJar: string,
+  gameDir: string
+): { kind: 'client' | 'server'; version: string; dest: string }[] {
+  const out: { kind: 'client' | 'server'; version: string; dest: string }[] = []
+  let zip: AdmZip | null = null
+  try {
+    zip = new AdmZip(installerJar)
+    const entry = zip.getEntry('install_profile.json')
+    if (!entry) return out
+    const profile = JSON.parse(zip.readAsText(entry)) as {
+      data?: Record<string, { client?: string; server?: string }>
+    }
+    const seen = new Set<string>()
+    for (const pair of Object.values(profile.data ?? {})) {
+      for (const token of [pair?.client, pair?.server]) {
+        if (!token) continue
+        const m = /^\[net\.minecraft:(client|server):([^:\]]+):mappings@txt\]$/.exec(token.trim())
+        if (!m) continue
+        const kind = m[1] as 'client' | 'server'
+        const version = m[2]
+        const key = `${kind}:${version}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const dest = path.join(
+          gamePaths(gameDir).libraries,
+          'net',
+          'minecraft',
+          kind,
+          version,
+          `${kind}-${version}-mappings.txt`
+        )
+        out.push({ kind, version, dest })
+      }
+    }
+  } catch {
+    /* 安装器读不了就当作没有 */
+  } finally {
+    zip = null
+  }
+  // 只要客户端的：installClient 不碰服务端映射
+  return out.filter((t) => t.kind === 'client')
+}
+
+/** 客户端映射（ProGuard txt）的下载地址：原版 json → 安装器自带 version.json → 版本清单 */
+async function findClientMappings(
+  gameDir: string,
+  mcVersion: string
+): Promise<{ url: string; size?: number; sha1?: string } | null> {
+  const fromJson = (raw: string): { url: string; size?: number; sha1?: string } | null => {
+    try {
+      const cm = JSON.parse(raw)?.downloads?.client_mappings
+      if (!cm?.url) return null
+      return { url: String(cm.url), size: Number(cm.size) || undefined, sha1: cm.sha1 || undefined }
+    } catch {
+      return null
+    }
+  }
+  try {
+    const p = versionJsonPath(gameDir, mcVersion)
+    if (fs.existsSync(p)) {
+      const hit = fromJson(await fsp.readFile(p, 'utf8'))
+      if (hit) return hit
+    }
+  } catch {
+    /* ignore */
+  }
+  // 本地没有原版 json 时，去 Mojang 版本清单查这个版本的 json 地址
+  try {
+    const manifest = await fetchJson<{ versions: { id: string; url: string }[] }>(
+      'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
+    )
+    const ent = manifest.versions?.find((v) => v.id === mcVersion)
+    if (ent?.url) {
+      const json = await fetchJson<{ downloads?: { client_mappings?: { url: string; size?: number; sha1?: string } } }>(
+        ent.url
+      )
+      const cm = json.downloads?.client_mappings
+      if (cm?.url) return { url: cm.url, size: cm.size, sha1: cm.sha1 }
+    }
+  } catch (e) {
+    log.warn('查询客户端映射地址失败', String(e))
+  }
+  return null
 }
 /** `[group:artifact:version:classifier@ext]` → libraries 下的真实路径 */
 function mavenTokenToFile(gameDir: string, token: string): string | null {
