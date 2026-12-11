@@ -4,13 +4,15 @@ RGL 从第一轮到第三十八轮的开发记录（含每轮的问题、方案�
 
 ---
 
-## 0.1.17：NeoForge / Forge 安装前预置客户端映射，修整合包安装失败
+## 0.1.17：NeoForge/Forge 预置客户端映射，Fabric/Quilt 装完即依赖齐全
 
 1. **故障**：整合包安装 NeoForge 21.1.268（MC 1.21.1）时，安装器在 `MERGE_MAPPING` 一步报 `Right does not exist: ...\libraries\net\minecraft\client\1.21.1-20240808.144430\client-1.21.1-20240808.144430-mappings.txt`。原因是前一步 `DOWNLOAD_MOJMAPS` 需要自己去 Mojang 抓客户端映射，国内这段链接经常连不上或中途断开，文件没落地，下一步就找不到右边的左合并对象。
 2. **方案**：`prepareForgeInstaller` 不再是空实现。运行安装器前，从 `install_profile.json` 的 `data` 里找出 `[net.minecraft:client:<ver>:mappings@txt]`，换算成 `libraries/net/minecraft/client/<ver>/<ver>-mappings.txt`；文件不存在就用启动器自己的下载器（多镜像 + 分段 + SHA-1 校验）预置好。安装器该 processor 自带 `--skipIfExists`，看到文件已在就跳过联网下载。
 3. **地址来源**：已安装的原版版本 json 的 `downloads.client_mappings` 优先；本地没有原版 json 时查 Mojang 版本清单拿到该版本 json。旧版 Forge（1.7.x/1.6.x）的 profile 里没有这个坐标，自动跳过，不影响老版本。
 4. **实测**：全新目录安装 1.21.1 + NeoForge 21.1.268，映射 9.2MB 预置成功，安装器一次跑通，`neoforge-21.1.268` 版本 json、`libraries/net/neoforged/neoforge/21.1.268` 全部就位，日志无「任务失败」。
 5. **顺带观察**：预置映射时有个镜像忽略 `Range` 把整个文件按段返回，导致分段合并大小不符（26.6MB/9.6MB），已自动回退单线程下载并校验通过——多通道的分段大小校验在这里起了作用。
+
+6. **Fabric / Quilt 装完直接可启动**：以前这两个加载器只写 `versions/<id>/<id>.json`，profile 里的 `fabric-loader`、`intermediary`、`asm`、`mixin` 这些库一个都不下，要等启动时被「环境补全」抓一遍才进得去，用户看到的就是「装完启动提示缺依赖，补全一次才能开」。现在装完立刻按 profile 的 libraries 补齐（同一套多镜像 + 校验通道），启动前依赖就是齐的。
 
 
 

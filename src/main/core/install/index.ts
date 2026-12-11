@@ -240,6 +240,16 @@ export async function installLoader(
   if (loader === 'fabric' || loader === 'quilt') {
     onProgress({ progress: base, message: `获取 ${LOADER_LABEL[loader]} 配置` })
     const result = await installFabricLike(gameDir, mcVersion, loader, loaderVersion)
+    // profile 里带着加载器自己要用的库（fabric-loader / intermediary / asm / mixin…），
+    // 以前只写 json 不下载，进游戏前才被启动时的补全逻辑抓下来，用户看到的是「缺依赖」。
+    // 这里装完就把它们下齐，依赖走的是和原版库同一条多镜像通道。
+    onProgress({ progress: 0.85, message: `补齐 ${LOADER_LABEL[loader]} 依赖库` })
+    await ensureLibraries(gameDir, result.json, (done, total) =>
+      onProgress({
+        progress: 0.85 + (done / Math.max(total, 1)) * 0.13,
+        message: `依赖库 ${done}/${total}`
+      })
+    )
     onProgress({ progress: 0.99, message: '整理为单文件夹实例' })
     await flattenAfterInstall(gameDir, result.versionId)
     onProgress({ progress: 1, message: '安装完成' })
