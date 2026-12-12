@@ -104,6 +104,10 @@ Section
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("PORTABLE_EXECUTABLE_APP_FILENAME", "${APP_FILENAME}").r0'
   ${StdUtils.GetAllParameters} $R0 0
 
+  ; 解压完成后必须把引导窗口藏起来：ExecWait 会一直等到启动器退出。
+  ; 不藏的话窗口会从启动图恢复成小尺寸的「RGL Setup: Installing」进度窗，
+  ; 关不掉、挡住界面，直到启动器退出才消失。
+  HideWindow
   !ifdef SPLASH_IMAGE
     BgImage::Destroy
   !endif
