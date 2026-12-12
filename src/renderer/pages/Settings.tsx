@@ -313,7 +313,9 @@ export function SettingsPage() {
 
       <div className="card" style={{ marginTop: 14 }}>
         <div className="card-title">缓存与清理</div>
-        <div className="hint-text">勾选要清理的目录即可按文件夹释放磁盘空间。只清缓存，不动已安装的版本、实例与存档。</div>
+        <div className="hint-text">
+          勾选要清理的目录，点「清理所选」会把该目录整个清空（含里面的缓存文件），清完目录仍保留。只清缓存，不动已安装的版本、实例与存档。
+        </div>
         <div className="list" style={{ marginTop: 8 }}>
           {caches.map((c) => {
             const checked = picked.includes(c.key)
@@ -368,6 +370,9 @@ export function SettingsPage() {
               上次清理释放 {formatBytes(lastFreed)}
             </span>
           )}
+        </div>
+        <div className="hint-text" style={{ marginTop: 8 }}>
+          另外每次启动都会自动清一遍：tmp 里的整合包解压目录、natives 旧目录、update 更新残留（保留 apply-update.log）。
         </div>
       </div>
 
@@ -445,7 +450,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.25'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.26'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"

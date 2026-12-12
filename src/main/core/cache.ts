@@ -6,10 +6,12 @@ import { log } from '../log'
 /**
  * 启动器缓存目录：设置页「缓存与清理」里能看大小、能按目录清理。
  *
- * - tmp：整合包安装用的临时区。里面的整包（cf-pack-*.zip / *.mrpack）是可复用缓存，
- *   解压出来的 cf-<时间戳> / mrpack-<时间戳> 才是纯临时文件。
+ * - tmp：整合包安装用的临时区。整包（cf-pack-*.zip / *.mrpack）是可复用缓存，
+ *   解压出来的 cf-<时间戳> / mrpack-<时间戳> 是纯临时文件，启动时自动清。
  * - installers：Forge / NeoForge 安装器 jar，装过一次后续同版本直接复用。
  * - optifine：OptiFine 安装器 jar，同样是复用缓存。
+ *
+ * 手动清理（设置页）会把选中的目录整个清空。
  */
 export type CacheKey = 'tmp' | 'installers' | 'optifine'
 
@@ -27,15 +29,15 @@ export interface CacheStat {
 const LABELS: Record<CacheKey, { label: string; desc: string }> = {
   tmp: {
     label: '临时目录（整合包安装）',
-    desc: '整合包下载的原包与解压出来的安装源。清理会删掉解压目录和下载中的残片，整合包原包保留（下次装同一个包不用重新下载）。'
+    desc: '整合包下载的原包与解压出来的安装源。手动清理会清空整个目录（含已下载的原包）；启动时会自动清掉解压目录，原包保留。'
   },
   installers: {
     label: '加载器安装器缓存',
-    desc: 'Forge / NeoForge 安装器 jar。留着的话重装同版本不用再下载；清理后下次安装会重新拉取。'
+    desc: 'Forge / NeoForge 安装器 jar。留着的话重装同版本不用再下载；手动清理后下次安装会重新拉取。'
   },
   optifine: {
     label: 'OptiFine 安装器缓存',
-    desc: 'OptiFine 各版本安装器 jar。清理后下次装 OptiFine 需要重新下载。'
+    desc: 'OptiFine 各版本安装器 jar。手动清理后下次装 OptiFine 需要重新下载。'
   }
 }
 
@@ -94,46 +96,18 @@ function rmrf(p: string): number {
 }
 
 /**
- * 清理指定目录。tmp 只清临时件（解压目录、.part 残片），整合包原包保留。
- * 返回释放的字节数与每个目录的明细。
+ * 清理指定目录：手动清理就是把选中的目录整个清空（tmp 里的整合包原包也一并删），
+ * 清完把目录重建好，路径还在。返回释放的字节数与每个目录的明细。
  */
 export function cleanCache(keys: CacheKey[]): { freed: number; detail: { key: CacheKey; freed: number }[] } {
   const detail: { key: CacheKey; freed: number }[] = []
   for (const key of keys) {
     const dir = cacheDir(key)
-    let freed = 0
-    if (key === 'tmp') {
-      let ents: fs.Dirent[] = []
-      try {
-        ents = fs.readdirSync(dir, { withFileTypes: true })
-      } catch {
-        ents = []
-      }
-      for (const e of ents) {
-        const full = path.join(dir, e.name)
-        if (e.isDirectory() && EXTRACT_DIR.test(e.name)) freed += rmrf(full)
-        else if (e.isFile() && /\.part$/i.test(e.name)) {
-          let before = 0
-          try {
-            before = fs.statSync(full).size
-          } catch {
-            before = 0
-          }
-          try {
-            fs.rmSync(full, { force: true })
-            freed += before
-          } catch {
-            /* 忽略 */
-          }
-        }
-      }
-    } else {
-      freed = rmrf(dir)
-      try {
-        fs.mkdirSync(dir, { recursive: true })
-      } catch {
-        /* 忽略 */
-      }
+    const freed = rmrf(dir)
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+    } catch {
+      /* 忽略 */
     }
     detail.push({ key, freed })
     if (freed > 0) log.info(`缓存已清理 ${key}：${(freed / 1048576).toFixed(1)}MB`)
@@ -142,14 +116,13 @@ export function cleanCache(keys: CacheKey[]): { freed: number; detail: { key: Ca
 }
 
 /**
- * 启动时自动清理（背景执行，不阻塞窗口）：
- * 1. tmp 里超过 7 天的解压目录（安装中断留下的）；
- * 2. natives 里超过 7 天的目录（每次启动游戏都会新建一份，游戏跑着的那份不会过期）；
+ * 启动时自动清理（背景执行，不阻塞窗口），每次启动都清一遍，范围固定：
+ * 1. tmp 里所有整合包解压目录（安装中断留下的）；
+ * 2. natives 里所有目录（每次启动游戏都会新建一份，这里清的是之前留下的）；
  * 3. update 目录整棵树（更新助手自解压出来的整份程序），只留 apply-update.log。
+ * 可复用的整合包原包、安装器缓存不在范围内。
  */
 export function sweepLaunchCaches(): void {
-  const weekAgo = Date.now() - 7 * 24 * 3600 * 1000
-
   // 1. 旧的整合包解压目录
   const tmpDir = cacheDir('tmp')
   try {
@@ -157,11 +130,9 @@ export function sweepLaunchCaches(): void {
       if (!e.isDirectory() || !EXTRACT_DIR.test(e.name)) continue
       const full = path.join(tmpDir, e.name)
       try {
-        if (fs.statSync(full).mtimeMs < weekAgo) {
-          const { size } = dirSize(full)
-          fs.rmSync(full, { recursive: true, force: true })
-          log.info(`清理过期整合包解压目录 ${e.name}（${(size / 1048576).toFixed(1)}MB）`)
-        }
+        const { size } = dirSize(full)
+        fs.rmSync(full, { recursive: true, force: true })
+        log.info(`清理整合包解压目录 ${e.name}（${(size / 1048576).toFixed(1)}MB）`)
       } catch {
         /* 正在被其它进程使用，下次再说 */
       }
@@ -177,11 +148,9 @@ export function sweepLaunchCaches(): void {
       if (!e.isDirectory()) continue
       const full = path.join(nativesDir, e.name)
       try {
-        if (fs.statSync(full).mtimeMs < weekAgo) {
-          const { size } = dirSize(full)
-          fs.rmSync(full, { recursive: true, force: true })
-          log.info(`清理过期 natives ${e.name}（${(size / 1048576).toFixed(1)}MB）`)
-        }
+        const { size } = dirSize(full)
+        fs.rmSync(full, { recursive: true, force: true })
+        log.info(`清理 natives ${e.name}（${(size / 1048576).toFixed(1)}MB）`)
       } catch {
         /* 忽略 */
       }
