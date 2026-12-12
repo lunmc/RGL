@@ -69,6 +69,8 @@ export async function installMrpack(
 ): Promise<ModpackInstallResult> {
   const tmp = path.join(launcherDataDirSafe(), 'tmp', `mrpack-${Date.now()}`)
   ensureDir(tmp)
+  // 不管装成功还是中途报错，解压出来的安装源都要删掉（下载的 .mrpack 原包保留在 tmp 里可复用）
+  try {
   onProgress({ progress: 0.02, message: '解压整合包' })
   const zip = new AdmZip(archive)
   zip.extractAllTo(tmp, true)
@@ -140,12 +142,13 @@ export async function installMrpack(
     if (fs.existsSync(src)) await copyDir(src, instanceDir)
   }
 
-  await fsp.rm(tmp, { recursive: true, force: true })
-
   // 摊平成自包含实例：实例目录里同时有完整 json 与 jar，versions 里不再有第二个文件夹
   await flattenAfterInstall(gameDir, instanceId)
   onProgress({ progress: 1, message: '整合包安装完成' })
   return { versionId: instanceId, instanceDir, name, skipped: [] }
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true }).catch(() => undefined)
+  }
 }
 
 interface CurseManifest {
@@ -172,6 +175,8 @@ export async function installCursePack(
 ): Promise<ModpackInstallResult> {
   const tmp = path.join(launcherDataDirSafe(), 'tmp', `cf-${Date.now()}`)
   ensureDir(tmp)
+  // 同上：装完或报错都清掉解压出来的安装源，.zip 原包保留
+  try {
   onProgress({ progress: 0.02, message: '解压整合包' })
   new AdmZip(archive).extractAllTo(tmp, true)
   const manifestFile = path.join(tmp, 'manifest.json')
@@ -308,10 +313,12 @@ export async function installCursePack(
   onProgress({ progress: 0.88, message: '写入覆盖配置' })
   const overridesDir = path.join(tmp, manifest.overrides ?? 'overrides')
   if (fs.existsSync(overridesDir)) await copyDir(overridesDir, instanceDir)
-  await fsp.rm(tmp, { recursive: true, force: true })
   await flattenAfterInstall(gameDir, instanceId)
   onProgress({ progress: 1, message: skipped.length ? `安装完成（${skipped.length} 个文件未能下载）` : '整合包安装完成' })
   return { versionId: instanceId, instanceDir, name: manifest.name, skipped }
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true }).catch(() => undefined)
+  }
 }
 
 /** 统一入口：根据压缩包内容自动识别格式 */

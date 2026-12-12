@@ -809,6 +809,47 @@ textarea {
   border-color: var(--accent);
 }
 
+/* 缓存清理的勾选框：跟随主题的方形勾选框 */
+.check {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: #1a2030;
+  cursor: pointer;
+  position: relative;
+  transition: background 0.15s, border-color 0.15s;
+}
+.check:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.check:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.check:checked::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 5px;
+  height: 9px;
+  border: solid #0c1117;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.check:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.check:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .switch {
   width: 42px;
   height: 24px;

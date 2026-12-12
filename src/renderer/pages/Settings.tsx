@@ -1,8 +1,18 @@
 import { useEffect, useState } from 'react'
 import type { UpdateInfo } from '@shared/types'
-import { Btn, Field, Switch, formatDate } from '../components/ui'
+import { Btn, Field, Switch, formatBytes, formatDate } from '../components/ui'
 import { UpdateDialog } from '../components/UpdatePrompt'
 import { useApp } from '../state/store'
+
+type CacheKey = 'tmp' | 'installers' | 'optifine'
+interface CacheRow {
+  key: CacheKey
+  label: string
+  desc: string
+  dir: string
+  size: number
+  files: number
+}
 
 export function SettingsPage() {
   const settings = useApp((s) => s.settings)
@@ -15,6 +25,36 @@ export function SettingsPage() {
   const [confirm, setConfirm] = useState<UpdateInfo | null>(null)
   const [dlUrl, setDlUrl] = useState('')
   const [dlDir, setDlDir] = useState('')
+  const [caches, setCaches] = useState<CacheRow[]>([])
+  const [picked, setPicked] = useState<CacheKey[]>([])
+  const [cleaning, setCleaning] = useState(false)
+  const [lastFreed, setLastFreed] = useState<number | null>(null)
+
+  const loadCaches = async (): Promise<void> => {
+    try {
+      const list = await window.rgl.cache.stats()
+      setCaches(list as CacheRow[])
+      setPicked((prev) => prev.filter((k) => list.some((c) => c.key === k && c.size > 0)))
+    } catch {
+      /* 统计失败就当没有缓存 */
+    }
+  }
+
+  const cleanPicked = async (): Promise<void> => {
+    if (!picked.length || cleaning) return
+    setCleaning(true)
+    try {
+      const r = await window.rgl.cache.clean(picked)
+      setLastFreed(r.freed)
+      toast(r.freed > 0 ? `已释放 ${formatBytes(r.freed)}` : '没有可清理的内容', 'success')
+      setPicked([])
+      await loadCaches()
+    } catch (e) {
+      toast(String(e).replace(/^Error:\s*/, '').slice(0, 160), 'error')
+    } finally {
+      setCleaning(false)
+    }
+  }
 
   useEffect(() => {
     window.rgl.app.paths().then(setPaths).catch(() => undefined)
@@ -30,6 +70,7 @@ export function SettingsPage() {
       .defaultDir()
       .then(setDlDir)
       .catch(() => undefined)
+    void loadCaches()
   }, [])
 
   const checkUpdate = async (): Promise<void> => {
@@ -98,44 +139,6 @@ export function SettingsPage() {
             <span className="hint-text mono">{paths.defaultGameDir}</span>
           </div>
         )}
-      </div>
-
-      <div className="card" style={{ marginTop: 14 }}>
-        <div className="card-title">便携目录</div>
-        <div className="hint-text">
-          配置、缓存、Java、日志都跟着启动器走，换机器时把启动器文件夹整体拷过去即可。
-        </div>
-        <div className="list" style={{ marginTop: 8 }}>
-          {[
-            ['启动器目录', paths?.root ?? '…'],
-            ['配置与缓存', paths?.config ?? '…'],
-            ['默认游戏目录', paths?.defaultGameDir ?? '…']
-          ].map(([label, value]) => (
-            <div key={label} className="list-item" style={{ cursor: 'default' }}>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="title">{label}</div>
-                <div className="sub mono ellipsis" title={value}>
-                  {value}
-                </div>
-              </div>
-              <Btn size="sm" variant="ghost" icon="folder" onClick={() => window.rgl.app.openPath(value)}>
-                打开
-              </Btn>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="card" style={{ marginTop: 14 }}>
-        <div className="card-title">版本隔离（默认开启，可关闭）</div>
-        <div className="hint-text">
-          开启时每个版本都是完整实例：<span className="mono">mods/ saves/ config/ resourcepacks/ options.txt</span>{' '}
-          全部放在 <span className="mono">{`{游戏目录}/versions/<版本名>`}</span> 里（与 jar/json 同级），
-          增删改只影响这一个实例。
-          <br />
-          需要共用时，去「版本管理」把对应实例的<span className="mono">隔离</span>开关关掉即可：
-          该实例的 mods/存档/config 回到游戏根目录，和未隔离的版本共用（已有文件原地保留，不会删除）。
-        </div>
       </div>
 
       <div className="grid cols-2" style={{ marginTop: 14 }}>
@@ -309,6 +312,66 @@ export function SettingsPage() {
       </div>
 
       <div className="card" style={{ marginTop: 14 }}>
+        <div className="card-title">缓存与清理</div>
+        <div className="hint-text">勾选要清理的目录即可按文件夹释放磁盘空间。只清缓存，不动已安装的版本、实例与存档。</div>
+        <div className="list" style={{ marginTop: 8 }}>
+          {caches.map((c) => {
+            const checked = picked.includes(c.key)
+            return (
+              <div key={c.key} className="list-item" style={{ cursor: 'default', alignItems: 'flex-start' }}>
+                <label style={{ display: 'flex', gap: 10, flex: 1, minWidth: 0, cursor: 'pointer' }}>
+                  <input
+                    data-focusable="true"
+                    type="checkbox"
+                    className="check"
+                    checked={checked}
+                    disabled={cleaning || c.size === 0}
+                    onChange={() => setPicked(checked ? picked.filter((k) => k !== c.key) : [...picked, c.key])}
+                    style={{ marginTop: 4 }}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="title">
+                      {c.label} · {formatBytes(c.size)}
+                      <span className="sub" style={{ marginLeft: 8 }}>
+                        {c.files} 个文件
+                      </span>
+                    </div>
+                    <div className="sub">{c.desc}</div>
+                    <div className="sub mono ellipsis" title={c.dir}>
+                      {c.dir}
+                    </div>
+                  </div>
+                </label>
+                <Btn size="sm" variant="ghost" icon="folder" onClick={() => window.rgl.app.openPath(c.dir)}>
+                  打开
+                </Btn>
+              </div>
+            )
+          })}
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Btn
+            size="sm"
+            variant="ghost"
+            onClick={() => setPicked(picked.length && picked.length === caches.filter((c) => c.size > 0).length ? [] : caches.filter((c) => c.size > 0).map((c) => c.key))}
+          >
+            {picked.length && picked.length === caches.filter((c) => c.size > 0).length ? '取消全选' : '全选'}
+          </Btn>
+          <Btn size="sm" variant="ghost" onClick={() => void loadCaches()} disabled={cleaning}>
+            刷新大小
+          </Btn>
+          <Btn size="sm" variant="danger" onClick={() => void cleanPicked()} disabled={cleaning || picked.length === 0}>
+            {cleaning ? '清理中…' : `清理所选（${picked.length}）`}
+          </Btn>
+          {lastFreed !== null && !cleaning && (
+            <span className="hint-text" style={{ alignSelf: 'center' }}>
+              上次清理释放 {formatBytes(lastFreed)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
         <div className="card-title">内容源</div>
         <Field label="版本/资源下载源">
           <select
@@ -382,7 +445,7 @@ export function SettingsPage() {
         <div className="about-head">
           <div className="about-brand">
             <div className="about-name">Rastar Group Launcher</div>
-            <div className="about-sub">RGL · v{version || '0.1.24'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
+            <div className="about-sub">RGL · v{version || '0.1.25'} · MIT 许可 · 便携版（配置与游戏都在启动器同级目录）</div>
           </div>
           <Btn
             variant="ghost"

@@ -35,6 +35,14 @@ const api = {
     set: (patch: Partial<Settings>) => invoke<Settings>('settings:set', patch),
     pickDir: () => invoke<string | null>('settings:pickDir')
   },
+  cache: {
+    stats: () =>
+      invoke<{ key: 'tmp' | 'installers' | 'optifine'; label: string; desc: string; dir: string; size: number; files: number }[]>(
+        'cache:stats'
+      ),
+    clean: (keys: ('tmp' | 'installers' | 'optifine')[]) =>
+      invoke<{ freed: number; detail: { key: string; freed: number }[] }>('cache:clean', keys)
+  },
   app: {
     openPath: (p: string) => invoke<void>('app:openPath', p),
     openExternal: (url: string) => invoke<void>('app:openExternal', url),

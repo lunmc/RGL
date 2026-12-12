@@ -4,6 +4,7 @@ import path from 'node:path'
 import dns from 'node:dns'
 import { registerIpc } from './ipc'
 import { applyUpdateFile, cleanupOldLaunchers, cleanupUpdateLeftovers } from './core/update'
+import { sweepLaunchCaches } from './core/cache'
 import { installLoader, installVanilla } from './core/install'
 import { log } from './log'
 import { store } from './store'
@@ -693,6 +694,8 @@ app.whenReady().then(async () => {
       cleanupOldLaunchers()
       // 上一轮更新留下的下载包 / 助手临时目录也一并清掉
       cleanupUpdateLeftovers()
+      // 过期缓存：整合包解压目录、natives、更新残留（超过 7 天才动，不影响正在用的）
+      sweepLaunchCaches()
       // 默认游戏目录改成启动器同级 .minecraft；旧默认路径的配置顺手搬一次
       const migrated = migrateGameDirIfNeeded(store.settings.gameDir)
       if (migrated.changed) {

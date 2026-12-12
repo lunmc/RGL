@@ -19,6 +19,7 @@ import type {
 } from '../shared/types'
 import { store } from './store'
 import { applyUpdate, checkUpdate } from './core/update'
+import { cacheStats, cleanCache, type CacheKey } from './core/cache'
 import { gamePaths, ensureDir, launcherDataDirSafe, defaultGameDir, portableRoot } from './paths'
 import { log } from './log'
 import {
@@ -229,6 +230,9 @@ export function registerIpc(): void {
     if (!/^https?:\/\//.test(url)) return
     await shell.openExternal(url)
   })
+  /* ------------------------ 缓存统计 / 清理 ------------------------ */
+  ipcMain.handle('cache:stats', () => cacheStats())
+  ipcMain.handle('cache:clean', (_e, keys: CacheKey[]) => cleanCache(Array.isArray(keys) ? keys : []))
   /* ------------------------ 窗口 / 托盘 / 退出 ------------------------ */
   // 关闭弹窗里的选择：记住时写回设置，下次点 X 直接按它处理
   ipcMain.handle('app:close-choice', (_e, p: { action: 'quit' | 'tray'; remember: boolean }) => {
