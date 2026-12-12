@@ -4,7 +4,7 @@ import path from 'node:path'
 import dns from 'node:dns'
 import { registerIpc } from './ipc'
 import { applyUpdateFile, cleanupOldLaunchers, cleanupUpdateLeftovers } from './core/update'
-import { sweepLaunchCaches } from './core/cache'
+import { hasUpdateLeftovers, sweepLaunchCaches, sweepUpdateLeftovers } from './core/cache'
 import { installLoader, installVanilla } from './core/install'
 import { log } from './log'
 import { store } from './store'
@@ -694,8 +694,8 @@ app.whenReady().then(async () => {
       cleanupOldLaunchers()
       // 上一轮更新留下的下载包 / 助手临时目录也一并清掉
       cleanupUpdateLeftovers()
-      // 过期缓存：整合包解压目录、natives、更新残留（超过 7 天才动，不影响正在用的）
-      sweepLaunchCaches()
+      // 自动清理：整合包解压目录、natives、更新残留
+      await sweepLaunchCaches()
       // 默认游戏目录改成启动器同级 .minecraft；旧默认路径的配置顺手搬一次
       const migrated = migrateGameDirIfNeeded(store.settings.gameDir)
       if (migrated.changed) {
@@ -725,6 +725,23 @@ app.whenReady().then(async () => {
     } catch (e) {
       log.warn('启动后台维护失败', String(e))
     }
+    // 更新助手退出时还会占用 update 里的文件，隔几秒补几刀，直到删干净为止
+    const retryDelays = [6000, 20000, 45000, 120000]
+    const retryUpdate = (i: number): void => {
+      if (i >= retryDelays.length) {
+        if (hasUpdateLeftovers()) log.warn('更新残留仍有文件被占用，下次启动再清')
+        return
+      }
+      setTimeout(() => {
+        void sweepUpdateLeftovers()
+          .then((n) => {
+            if (n > 0) log.info(`补清更新残留：${(n / 1048576).toFixed(1)}MB`)
+            if (hasUpdateLeftovers()) retryUpdate(i + 1)
+          })
+          .catch(() => retryUpdate(i + 1))
+      }, retryDelays[i]).unref()
+    }
+    retryUpdate(0)
   })()
 
   app.on('activate', () => {
