@@ -1,6 +1,6 @@
 {
   "name": "rgl-launcher",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "description": "RGL（Rastar Group Launcher）— 多平台 Minecraft 启动器（手柄原生支持 / 多账号 / 整合包与模组管理）",
   "main": "./out/main/index.js",
   "author": "RGL Project",
@@ -12,7 +12,7 @@
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "dist": "npm run build && electron-builder",
-    "dist:win": "npm run build && electron-builder --win",
+    "dist:win": "node scripts/patch-nsis-template.cjs && npm run build && electron-builder --win",
     "dist:mac": "npm run build && electron-builder --mac",
     "dist:linux": "npm run build && electron-builder --linux"
   },

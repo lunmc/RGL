@@ -81,11 +81,24 @@ export function compareVersion(a: string, b: string): number {
   return 0
 }
 
-function pickDownload(assets: ReleaseAsset[]): string | undefined {
-  const exe = assets.find((a) => /\.exe$/i.test(a.name))
-  if (exe) return exe.url
-  const zip = assets.find((a) => /\.(zip|7z)$/i.test(a.name))
-  return zip?.url
+/** 便携单文件版（electron-builder portable）启动时会把真实 exe 解压到临时目录并设这两个变量 */
+export function isPortableMode(): boolean {
+  return Boolean(process.env.PORTABLE_EXECUTABLE_FILE)
+}
+
+/**
+ * 从发行版资产里挑要下载的那个 exe。
+ * 安装版要 Setup（跑安装包），便携版要 Portable（直接覆盖 exe）；
+ * 老发行版只有一个 RGL-x64.exe 时按当前模式兜底用它。
+ */
+function pickDownload(assets: ReleaseAsset[], portable: boolean): string | undefined {
+  const exes = assets.filter((a) => /\.exe$/i.test(a.name))
+  const want = portable ? /portable/i : /setup/i
+  const other = portable ? /setup/i : /portable/i
+  const exact = exes.find((a) => want.test(a.name))
+  if (exact) return exact.url
+  const plain = exes.find((a) => !other.test(a.name))
+  return (plain ?? exes[0])?.url
 }
 
 interface GiteeRelease {
@@ -199,7 +212,7 @@ async function runCheck(force: boolean): Promise<UpdateInfo> {
     pageUrl: rel.html_url || RELEASES_PAGE,
     assets,
     checkedAt: Date.now(),
-    downloadUrl: pickDownload(assets)
+    downloadUrl: pickDownload(assets, isPortableMode())
   }
   writeState({ day: today(), info })
   log.info(`更新检查：当前 ${current} / 最新 ${latest}${info.hasUpdate ? '（有新版本）' : '（已是最新）'}`)
@@ -441,6 +454,18 @@ export async function applyUpdate(onProgress: (p: UpdateProgress) => void): Prom
 
   const file = await downloadUpdate(info, onProgress)
   onProgress({ phase: 'replace', received: 1, total: 1, percent: 100 })
+
+  if (!isPortableMode()) {
+    // 安装版：下载的是 Setup，交给它自己覆盖整个安装目录。
+    // 用 cmd 等几秒（主进程这时正在退出，文件还被锁着），再静默安装（/S），装完自动拉起新版本。
+    const script = path.join(updateDir(), 'install-update.cmd')
+    const name = path.basename(file)
+    fs.writeFileSync(script, `@echo off\r\ntimeout /t 4 /nobreak >nul\r\nstart "" "%~dp0${name}" /S\r\n`, 'utf8')
+    spawn('cmd.exe', ['/c', script], { detached: true, stdio: 'ignore', windowsHide: true, cwd: updateDir() }).unref()
+    log.info(`已启动安装程序：${file}`)
+    return { restarted: true, message: `已下载 v${info.latest}，正在安装并重启` }
+  }
+
   // 便携版（electron-builder portable）运行时真正的 exe 是临时解压目录里的那份，
   // 要覆盖的是用户双击的那个文件，electron-builder 会把它放在 PORTABLE_EXECUTABLE_FILE。
   const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath

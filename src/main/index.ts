@@ -25,6 +25,12 @@ migrateLegacyLauncherData()
 
 let mainWindow: BrowserWindow | null = null
 
+/** 启动耗时打点：日志里能直接看到每一段花了多久（排查「启动慢」用） */
+const BOOT_T0 = Date.now()
+function mark(label: string): void {
+  log.info(`启动耗时 ${label}：${Date.now() - BOOT_T0}ms`)
+}
+
 function createWindow(): void {
   const settings = store.settings
   mainWindow = new BrowserWindow({
@@ -64,7 +70,16 @@ function createWindow(): void {
     }
   })
 
-  mainWindow.on('ready-to-show', () => {    mainWindow?.show()
+  mainWindow.on('ready-to-show', () => {
+    mainWindow?.show()
+    mark('窗口显示')
+    // 渲染进程自己的首屏耗时（导航开始 → 首帧/内容绘制）
+    mainWindow?.webContents
+      .executeJavaScript(
+        `(() => { const p = performance.getEntriesByType('paint').map(e => e.name + '=' + Math.round(e.startTime)); return p.join(',') || 'none' })()`
+      )
+      .then((v) => log.info(`启动耗时 首屏绘制：${v}`))
+      .catch(() => undefined)
     // 截图模式：RGL_SHOT_TRAY=1 用来验证托盘图标（隐藏窗口后截图桌面）
     if (process.env.RGL_SHOT_TRAY) {
       setTimeout(() => {
@@ -660,42 +675,54 @@ if (!cliMode) {
 }
 
 app.whenReady().then(async () => {
-  // 更新上来以后，把同目录里带版本号的旧启动器清掉
-  cleanupOldLaunchers()
-  // 上一轮更新留下的下载包 / 助手临时目录也一并清掉
-  cleanupUpdateLeftovers()
-  // 默认游戏目录改成启动器同级 .minecraft；旧默认路径的配置顺手搬一次
-  const migrated = migrateGameDirIfNeeded(store.settings.gameDir)
-  if (migrated.changed) {
-    store.patchSettings({ gameDir: migrated.gameDir })
-    log.info('默认游戏目录已切换为', migrated.gameDir)
-  }
-  // 指向已不存在的实例目录（历史测试残留）清掉，避免整合包页出现幽灵实例
-  const stale = Object.entries(store.settings.instanceDirs ?? {}).filter(([, dir]) => {
-    try {
-      return !fs.existsSync(dir)
-    } catch {
-      return true
-    }
-  })
-  if (stale.length) {
-    const dirs = { ...(store.settings.instanceDirs ?? {}) }
-    for (const [k] of stale) delete dirs[k]
-    store.patchSettings({ instanceDirs: dirs })
-    log.info('清理失效实例目录', stale.map(([k]) => k).join(', '))
-  }
-  ensureDir(store.settings.gameDir)
+  mark('electron 就绪')
   registerIpc()
   if (cliMode) {
     await runCli(process.argv.slice(1))
     return
   }
-  // 所有版本统一升级为完整实例：versions/<版本> 自带 mods/saves/config
-  await ensureAllInstances().catch((e) => log.warn('初始化实例目录失败', String(e)))
-  // 把历史带 inheritsFrom 的版本摊平成单文件夹实例（PCL2-CE 那种结构）
-  await flattenAll(store.settings.gameDir).catch((e) => log.warn('摊平版本失败', String(e)))
+  // 先把窗口建出来，用户先看到界面；清理/迁移/实例归一这些体力活全部挪到窗口之后，
+  // 它们在慢盘上要几秒，挡在 createWindow 前面就是纯等待
   createWindow()
+  mark('窗口已创建')
   log.info('启动器已启动', process.platform, process.arch)
+
+  void (async () => {
+    try {
+      // 更新上来以后，把同目录里带版本号的旧启动器清掉
+      cleanupOldLaunchers()
+      // 上一轮更新留下的下载包 / 助手临时目录也一并清掉
+      cleanupUpdateLeftovers()
+      // 默认游戏目录改成启动器同级 .minecraft；旧默认路径的配置顺手搬一次
+      const migrated = migrateGameDirIfNeeded(store.settings.gameDir)
+      if (migrated.changed) {
+        store.patchSettings({ gameDir: migrated.gameDir })
+        log.info('默认游戏目录已切换为', migrated.gameDir)
+      }
+      // 指向已不存在的实例目录（历史测试残留）清掉，避免整合包页出现幽灵实例
+      const stale = Object.entries(store.settings.instanceDirs ?? {}).filter(([, dir]) => {
+        try {
+          return !fs.existsSync(dir)
+        } catch {
+          return true
+        }
+      })
+      if (stale.length) {
+        const dirs = { ...(store.settings.instanceDirs ?? {}) }
+        for (const [k] of stale) delete dirs[k]
+        store.patchSettings({ instanceDirs: dirs })
+        log.info('清理失效实例目录', stale.map(([k]) => k).join(', '))
+      }
+      ensureDir(store.settings.gameDir)
+      // 所有版本统一升级为完整实例：versions/<版本> 自带 mods/saves/config
+      await ensureAllInstances().catch((e) => log.warn('初始化实例目录失败', String(e)))
+      // 把历史带 inheritsFrom 的版本摊平成单文件夹实例（PCL2-CE 那种结构）
+      await flattenAll(store.settings.gameDir).catch((e) => log.warn('摊平版本失败', String(e)))
+      mark('后台维护完成')
+    } catch (e) {
+      log.warn('启动后台维护失败', String(e))
+    }
+  })()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

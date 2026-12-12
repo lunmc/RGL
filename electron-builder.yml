@@ -11,8 +11,9 @@ files:
 asarUnpack:
   - "**/*.node"
 win:
+  # 只发单文件便携版。注意打包前要先跑 node scripts/patch-nsis-template.cjs，
+  # 让便携版复用已解压目录（否则每次启动都要重新解压 280MB，约 13 秒）。
   target:
-    - nsis
     - portable
   artifactName: RGL-${arch}.${ext}
   # 未签名构建：签名需要证书，图标/版本信息由 scripts/after-pack.cjs 用 rcedit 写入
@@ -20,9 +21,15 @@ win:
   signAndEditExecutable: false
 afterPack: scripts/after-pack.cjs
 nsis:
-  oneClick: false
-  allowToChangeInstallationDirectory: true
+  oneClick: true
   perMachine: false
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  artifactName: RGL-${version}-Setup.${ext}
+portable:
+  artifactName: RGL-${version}-Portable.${ext}
+  # 便携版启动时必须先解压整包（10 秒以上），给个启动图，让等待期间有反馈
+  splashImage: build/portable-splash.bmp
 mac:
   target:
     - dmg

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { Sidebar } from './components/Sidebar'
 import { Toasts, TaskPanel } from './components/Overlays'
 import { SelectMenu } from './components/SelectMenu'
@@ -11,14 +11,17 @@ import { gamepad } from './gamepad/GamepadService'
 import { activateFocused, cancelAdjust, endAdjust, focusFirst, moveFocus, overlayOpen } from './gamepad/navigation'
 import { closeSelectMenu } from './gamepad/selectMenu'
 import { HomePage } from './pages/Home'
-import { VersionsPage } from './pages/Versions'
-import { ModsPage } from './pages/Mods'
-import { ModpacksPage } from './pages/Modpacks'
-import { SavesPage } from './pages/Saves'
-import { AccountsPage } from './pages/Accounts'
-import { JavaPage } from './pages/Java'
-import { GamepadPage } from './pages/Gamepad'
-import { SettingsPage } from './pages/Settings'
+
+// 首屏之外的页面按需加载：把 8 个页面的解析/执行成本从启动路径上挪走，
+// 首页先出来，点到别的页再拉代码（本地文件，切换几乎无感）
+const VersionsPage = lazy(() => import('./pages/Versions').then((m) => ({ default: m.VersionsPage })))
+const ModsPage = lazy(() => import('./pages/Mods').then((m) => ({ default: m.ModsPage })))
+const ModpacksPage = lazy(() => import('./pages/Modpacks').then((m) => ({ default: m.ModpacksPage })))
+const SavesPage = lazy(() => import('./pages/Saves').then((m) => ({ default: m.SavesPage })))
+const AccountsPage = lazy(() => import('./pages/Accounts').then((m) => ({ default: m.AccountsPage })))
+const JavaPage = lazy(() => import('./pages/Java').then((m) => ({ default: m.JavaPage })))
+const GamepadPage = lazy(() => import('./pages/Gamepad').then((m) => ({ default: m.GamepadPage })))
+const SettingsPage = lazy(() => import('./pages/Settings').then((m) => ({ default: m.SettingsPage })))
 
 const PAGE_ORDER = ['home', 'versions', 'mods', 'modpacks', 'saves', 'accounts', 'java', 'gamepad', 'settings'] as const
 
@@ -160,15 +163,17 @@ export default function App() {
     <div className="app">
       <Sidebar />
       <main className="main">
-        {page === 'home' && <HomePage />}
-        {page === 'versions' && <VersionsPage />}
-        {page === 'mods' && <ModsPage />}
-        {page === 'modpacks' && <ModpacksPage />}
-        {page === 'saves' && <SavesPage />}
-        {page === 'accounts' && <AccountsPage />}
-        {page === 'java' && <JavaPage />}
-        {page === 'gamepad' && <GamepadPage />}
-        {page === 'settings' && <SettingsPage />}
+        <Suspense fallback={<div style={{ padding: 24, color: 'var(--muted)' }}>加载中…</div>}>
+          {page === 'home' && <HomePage />}
+          {page === 'versions' && <VersionsPage />}
+          {page === 'mods' && <ModsPage />}
+          {page === 'modpacks' && <ModpacksPage />}
+          {page === 'saves' && <SavesPage />}
+          {page === 'accounts' && <AccountsPage />}
+          {page === 'java' && <JavaPage />}
+          {page === 'gamepad' && <GamepadPage />}
+          {page === 'settings' && <SettingsPage />}
+        </Suspense>
       </main>
       <TaskPanel />
       <PackDrop />
