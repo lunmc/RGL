@@ -34,7 +34,21 @@ Section
     HideWindow
   !endif
 
+  ; 解压目录优先放在 exe 同级的 .\rgl-launcher\portable-runtime（跟着启动器一起走）；
+  ; 放 exe 旁边写不了（比如放在受保护目录、只读盘）时退回 %LOCALAPPDATA%。
+  StrCpy $INSTDIR "$EXEDIR\rgl-launcher\portable-runtime"
+  ClearErrors
+  CreateDirectory "$INSTDIR"
+  FileOpen $1 "$INSTDIR\.writable" w
+  IfErrors 0 rgl_dir_ok
   StrCpy $INSTDIR "$LOCALAPPDATA\rgl-launcher\portable-runtime"
+  CreateDirectory "$INSTDIR"
+  Goto rgl_dir_done
+  rgl_dir_ok:
+  FileClose $1
+  Delete "$INSTDIR\.writable"
+  rgl_dir_done:
+
   System::Call 'Kernel32::SetEnvironmentVariable(t, t)i ("RGL_RUNTIME_DIR", "$INSTDIR").r0'
 
   IfFileExists "$INSTDIR\rgl-runtime-${VERSION}.mark" 0 rgl_extract

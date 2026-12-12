@@ -47,7 +47,7 @@ npm run dist:win   # 打包 Windows 便携版（另有 dist:mac / dist:linux）
 
 打包产物在 `release/`，便携 exe 命名规则为 `RGL-<version>-Portable.exe`。
 
-> 便携版启动复用：打包前会执行 `node scripts/patch-nsis-template.cjs`，把 `build/portable.nsi` 覆盖到 electron-builder 模板。这样单文件 exe 只在首次运行或版本变化时解压一次到 `%LOCALAPPDATA%\rgl-launcher\portable-runtime`，之后启动直接复用（秒开）。手动执行 `npx electron-builder` 前请先跑一次这个脚本，否则会退回「每次启动重新解压」的默认行为。
+> 便携版启动复用：打包前会执行 `node scripts/patch-nsis-template.cjs`，把 `build/portable.nsi` 覆盖到 electron-builder 模板。这样单文件 exe 只在首次运行或版本变化时解压一次，解压目录在 exe 同级 `rgl-launcher\portable-runtime`（该位置不可写时自动退回 `%LOCALAPPDATA%\rgl-launcher\portable-runtime`），之后启动直接复用（秒开）。手动执行 `npx electron-builder` 前请先跑一次这个脚本，否则会退回「每次启动重新解压」的默认行为。
 
 ### 命令行模式（脚本 / CI，无窗口）
 
