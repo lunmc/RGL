@@ -1491,3 +1491,21 @@ input:focus {
   color: var(--danger);
   word-break: break-all;
 }
+
+/* ------------------------- 模组去重 / 中文名 ------------------------- */
+.list-item.mod-dup {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.07);
+}
+.badge.danger {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--danger);
+}
+.mod-cn {
+  color: var(--accent);
+  font-weight: 600;
+  margin-right: 6px;
+}
+.mod-name {
+  color: var(--muted);
+}

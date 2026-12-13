@@ -187,7 +187,10 @@ const api = {
       fileName: string
       fileSize?: number
       title?: string
-    }) => invoke<{ file: string; title: string; fileName: string; installed: string[]; missing: unknown[] }>('mods:install-cf-file', p),
+    }) => invoke<{ file: string; title: string; fileName: string; installed: string[]; replaced?: string[]; missing: unknown[] }>(
+      'mods:install-cf-file',
+      p
+    ),
     versions: (p: { projectId: string; gameVersion?: string; loader?: string }) => invoke<ModVersionInfo[]>('mods:versions', p),
     install: (p: {
       versionId: string
@@ -196,15 +199,33 @@ const api = {
       loader?: string
       projectId?: string
     }) =>
-      invoke<{ file: string; installed: string[]; missing: { projectId: string; reason: string }[] }>('mods:install', p),
+      invoke<{
+        file: string
+        installed: string[]
+        missing: { projectId: string; reason: string }[]
+        skippedInstalled?: string[]
+        replaced?: string[]
+      }>('mods:install', p),
     installCurse: (p: { versionId: string; input: string; gameVersion?: string; loader?: string }) =>
-      invoke<{ file: string; title: string; fileName: string }>('mods:install-curse', p),
+      invoke<{ file: string; title: string; fileName: string; replaced?: string[] }>('mods:install-curse', p),
+    /** 中文核对：走 mcmod 查译名，已核对过的条目跳过 */
+    checkChinese: (versionId: string) =>
+      invoke<{ checked: number; found: number; skipped: number }>('mods:check-chinese', versionId),
     /** 已安装模组的读取进度（整合包几百个模组时用） */
     onProgress: (cb: (p: { versionId: string; done: number; total: number }) => void) => {
       const handler = (_e: unknown, data: { versionId: string; done: number; total: number }): void => cb(data)
       ipcRenderer.on('mods:progress', handler)
       return (): void => {
         ipcRenderer.removeListener('mods:progress', handler)
+      }
+    },
+    /** 中文核对的进度 */
+    onChineseProgress: (cb: (p: { versionId: string; done: number; total: number; name: string }) => void) => {
+      const handler = (_e: unknown, data: { versionId: string; done: number; total: number; name: string }): void =>
+        cb(data)
+      ipcRenderer.on('mods:cn-progress', handler)
+      return (): void => {
+        ipcRenderer.removeListener('mods:cn-progress', handler)
       }
     }
   },

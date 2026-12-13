@@ -162,6 +162,14 @@ export interface ModFile {
   authors?: string[]
   icon?: string
   loader?: string
+  /** 中文核对拿到的中文名（mcmod），没有则为空 */
+  cnName?: string
+  /** 与列表里其它模组同身份（同 modId）被判为重复，已自动禁用 */
+  duplicate?: boolean
+  /** 重复时被保留的那一份的文件名 */
+  duplicateOf?: string
+  /** 该模组一共有几个文件份（含自己），>1 说明有重复 */
+  duplicates?: number
 }
 
 export interface ModSearchResult {

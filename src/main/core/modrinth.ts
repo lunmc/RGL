@@ -3,6 +3,8 @@ import type { ActiveDownload, ModSearchResult, ModVersionInfo } from '../../shar
 import { fetchJson } from './http'
 import { Downloader, downloadConcurrency, downloadFile, type DownloadItem } from './downloader'
 import { log } from '../log'
+import { launcherDataDirSafe } from '../paths'
+import { commitModFile, installedModIndex } from './mods'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 
@@ -153,6 +155,10 @@ export interface DependencyInstallResult {
   installed: string[]
   /** 装不上的前置（通常是跨加载器、已内置、或需要手动选择） */
   missing: { projectId: string; reason: string }[]
+  /** 因为已经装过（同 modId）而跳过的前置 */
+  skippedInstalled: string[]
+  /** 被同身份新版本替换掉的旧文件 */
+  replaced: string[]
 }
 
 /** 取某个前置项目在当前游戏版本 + 加载器下的最新版本 */
@@ -217,19 +223,21 @@ export async function installWithDependencies(opts: {
 }): Promise<DependencyInstallResult> {
   const { destDir, gameVersion, loader, onProgress, onDownload } = opts
   const missing: { projectId: string; reason: string }[] = []
-  const planned: ModVersionInfo[] = []
+  const planned: { version: ModVersionInfo; depth: number; projectId?: string }[] = []
   const seenProjects = new Set<string>(opts.rootProjectId ? [opts.rootProjectId] : [])
   const seenFiles = new Set<string>()
 
   // 1. 解析依赖树（不下载）
-  const queue: { version: ModVersionInfo; depth: number }[] = [{ version: opts.version, depth: 0 }]
+  const queue: { version: ModVersionInfo; depth: number; projectId?: string }[] = [
+    { version: opts.version, depth: 0, projectId: opts.rootProjectId }
+  ]
   while (queue.length) {
-    const { version, depth } = queue.shift()!
+    const { version, depth, projectId } = queue.shift()!
     const key = version.fileName || version.id
     if (seenFiles.has(key)) continue
     if (planned.length >= DEP_TOTAL_LIMIT) break
     seenFiles.add(key)
-    planned.push(version)
+    planned.push({ version, depth, projectId })
     if (depth >= DEP_DEPTH_LIMIT) continue
     const required = (version.dependencies ?? []).filter(
       (d) => d.dependencyType === 'required' && d.projectId
@@ -247,7 +255,7 @@ export async function installWithDependencies(opts: {
           })
           continue
         }
-        queue.push({ version: next, depth: depth + 1 })
+        queue.push({ version: next, depth: depth + 1, projectId: dep.projectId })
       } catch (e) {
         missing.push({ projectId: dep.projectId, reason: String(e) })
       }
@@ -257,20 +265,44 @@ export async function installWithDependencies(opts: {
   // 2. 并行下载：多个文件同时跑，单个文件按体积走多通道分段
   await fsp.mkdir(destDir, { recursive: true })
   const items: DownloadItem[] = []
+  const installedIndex = await installedModIndex(destDir)
+  const projectIds = await loadProjectModIds()
   const installed: string[] = []
-  for (const v of planned) {
+  const skippedInstalled: string[] = []
+  const replaced: string[] = []
+  interface Staged {
+    version: ModVersionInfo
+    tmp: string
+    base: string
+    isRoot: boolean
+    projectId?: string
+  }
+  const staged: Staged[] = []
+
+  for (const p of planned) {
+    const v = p.version
     if (!v.fileName) continue
-    const dest = path.join(destDir, path.basename(v.fileName))
-    installed.push(path.basename(dest))
-    if (fs.existsSync(dest) && (!v.fileSize || fs.statSync(dest).size === v.fileSize)) continue
+    const base = path.basename(v.fileName)
+    const dest = path.join(destDir, base)
+    // 前置：这个项目以前装过、记下的 modId 还在目录里 → 直接用现成的
+    if (p.depth > 0 && p.projectId) {
+      const known = projectIds[p.projectId]
+      if (known && installedIndex.has(known)) {
+        skippedInstalled.push(base)
+        continue
+      }
+    }
+    // 同名同大小的文件已经在了：当成已安装，不重复下载
+    if (fs.existsSync(dest) && (!v.fileSize || fs.statSync(dest).size === v.fileSize)) {
+      installed.push(base)
+      continue
+    }
     if (!v.downloadUrl) continue
-    items.push({
-      url: v.downloadUrl,
-      dest,
-      size: v.fileSize || undefined,
-      sha1: v.sha1,
-      label: path.basename(dest)
-    })
+    installed.push(base)
+    // 先落到临时名，读完 modId 再去掉同身份旧文件，避免新旧版本同时留在 mods 里
+    const tmp = `${dest}.rglinstall`
+    items.push({ url: v.downloadUrl, dest: tmp, size: v.fileSize || undefined, sha1: v.sha1, label: base })
+    staged.push({ version: v, tmp, base, isRoot: p.depth === 0, projectId: p.projectId })
   }
 
   if (items.length) {
@@ -286,6 +318,72 @@ export async function installWithDependencies(opts: {
     await dl.run(items)
   }
 
-  log.info(`模组安装：${installed.length} 个文件（新下 ${items.length} 个），缺 ${missing.length} 个前置`)
-  return { installed, missing }
+  // 3. 去重落盘：同 modId 的旧版本（含已禁用）先删掉，前置已装则跳过
+  for (const s of staged) {
+    if (!fs.existsSync(s.tmp)) {
+      const i = installed.indexOf(s.base)
+      if (i >= 0) installed.splice(i, 1)
+      continue
+    }
+    try {
+      const r = await commitModFile(destDir, s.tmp, s.base, {
+        skipIfInstalled: !s.isRoot,
+        installed: installedIndex
+      })
+      if (r.skipped) {
+        skippedInstalled.push(s.base)
+        const i = installed.indexOf(s.base)
+        if (i >= 0) installed.splice(i, 1)
+        continue
+      }
+      replaced.push(...r.removed.filter((n) => n !== s.base))
+      if (s.projectId && r.modId) {
+        projectIds[s.projectId] = r.modId.toLowerCase()
+      }
+    } catch (e) {
+      log.warn('模组落盘失败', s.base, String(e))
+      const i = installed.indexOf(s.base)
+      if (i >= 0) installed.splice(i, 1)
+    }
+  }
+  await saveProjectModIds(projectIds)
+
+  log.info(
+    `模组安装：${installed.length} 个文件（新下 ${items.length} 个，跳过已装前置 ${skippedInstalled.length} 个，替换旧版本 ${replaced.length} 个），缺 ${missing.length} 个前置`
+  )
+  return { installed, missing, skippedInstalled, replaced }
 }
+
+/* -------------------------- 项目 ID → modId 记忆 -------------------------- */
+
+/** Modrinth 前置只给项目 ID，要把「已装过这个前置」判断出来，就记住它装下来的 modId */
+const PROJECT_IDS_MAX = 2000
+
+function projectModIdsFile(): string {
+  return path.join(launcherDataDirSafe(), 'cache', 'modids.json')
+}
+
+async function loadProjectModIds(): Promise<Record<string, string>> {
+  try {
+    const j = JSON.parse(await fsp.readFile(projectModIdsFile(), 'utf8')) as Record<string, string>
+    if (j && typeof j === 'object') return j
+  } catch {
+    /* 还没装过模组 */
+  }
+  return {}
+}
+
+async function saveProjectModIds(map: Record<string, string>): Promise<void> {
+  try {
+    const keys = Object.keys(map)
+    if (keys.length > PROJECT_IDS_MAX) {
+      for (const k of keys.slice(0, keys.length - PROJECT_IDS_MAX)) delete map[k]
+    }
+    const file = projectModIdsFile()
+    await fsp.mkdir(path.dirname(file), { recursive: true })
+    await fsp.writeFile(file, JSON.stringify(map), 'utf8')
+  } catch (e) {
+    log.warn('写入项目 ID 索引失败', String(e))
+  }
+}
+

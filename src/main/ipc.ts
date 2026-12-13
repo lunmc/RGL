@@ -47,7 +47,7 @@ import { yggdrasilLogin, probeServer } from './core/auth/yggdrasil'
 import { liveInteractiveLogin } from './core/auth/microsoft-live'
 import { buildLaunchCommand, killGame, launch } from './core/launch'
 import { contentDirFor, isolationInfo, renameInstance, setIsolated } from './core/instance'
-import { deleteMod, listMods, modsDirFor, toggleMod } from './core/mods'
+import { checkModChineseNames, commitModFile, deleteMod, listMods, modsDirFor, toggleMod } from './core/mods'
 import { downloadVersionTo, installWithDependencies, listProjectVersions, searchProjects } from './core/modrinth'
 import { defaultExportName, exportInstance, importPack, probePack, type ExportFormat } from './core/packio'
 import { ensureInstanceEnvironment, type RepairProgress } from './core/repair'
@@ -658,6 +658,15 @@ export function registerIpc(): void {
     await deleteMod(modsDirFor(contentDirFor(versionId)), fileName)
     return true
   })
+  // 中文核对：去 mcmod 查译名，已核对过的条目会跳过
+  ipcMain.handle('mods:check-chinese', async (e, versionId: string) => {
+    const dir = modsDirFor(contentDirFor(versionId))
+    ensureDir(dir)
+    const list = await listMods(dir)
+    return await checkModChineseNames(dir, list, (done, total, name) => {
+      if (!e.sender.isDestroyed()) e.sender.send('mods:cn-progress', { versionId, done, total, name })
+    })
+  })
   ipcMain.handle('mods:open-folder', async (_e, versionId: string) => {
     const dir = modsDirFor(contentDirFor(versionId))
     ensureDir(dir)
@@ -692,6 +701,7 @@ export function registerIpc(): void {
         ensureDir(dir)
         const name = path.basename(p.fileName)
         const dest = path.join(dir, name)
+        const tmp = `${dest}.rglinstall`
         if (!(fs.existsSync(dest) && p.fileSize && fs.statSync(dest).size === p.fileSize)) {
           report({ progress: 0.05, message: `下载 ${p.title ?? name}` })
           const dl = new Downloader({
@@ -710,7 +720,7 @@ export function registerIpc(): void {
           let lastErr: unknown
           for (const url of cfFileUrls(p.fileId, name)) {
             try {
-              await dl.run([{ url, dest, size: p.fileSize || undefined, label: name }])
+              await dl.run([{ url, dest: tmp, size: p.fileSize || undefined, label: name }])
               lastErr = undefined
               break
             } catch (e) {
@@ -719,7 +729,18 @@ export function registerIpc(): void {
           }
           if (lastErr) throw lastErr
         }
-        return { file: dest, title: p.title ?? name, fileName: name, installed: [dest], missing: [] }
+        // 读 modId 后替换同身份旧文件（换版本时不留两份）
+        const commit = fs.existsSync(tmp)
+          ? await commitModFile(dir, tmp, name)
+          : { fileName: name, removed: [] as string[] }
+        return {
+          file: path.join(dir, commit.fileName ?? name),
+          title: p.title ?? name,
+          fileName: commit.fileName ?? name,
+          installed: [commit.fileName ?? name],
+          replaced: commit.removed,
+          missing: []
+        }
       })
   )
   ipcMain.handle(
@@ -753,7 +774,13 @@ export function registerIpc(): void {
               active: d.active
             })
         })
-        return { file: path.join(dir, r.installed[0] ?? ''), installed: r.installed, missing: r.missing }
+        return {
+          file: path.join(dir, r.installed[0] ?? ''),
+          installed: r.installed,
+          missing: r.missing,
+          skippedInstalled: r.skippedInstalled,
+          replaced: r.replaced
+        }
       })
   )
 
@@ -794,6 +821,7 @@ export function registerIpc(): void {
         ensureDir(dir)
         const name = path.basename(file.name)
         const dest = path.join(dir, name)
+        const tmp = `${dest}.rglinstall`
         let lastErr: unknown
         for (const url of cfFileUrls(file.id, name)) {
           try {
@@ -809,7 +837,7 @@ export function registerIpc(): void {
                   active: x.active
                 })
             })
-            await dl.run([{ url, dest, size: file.size || undefined, label: name }])
+            await dl.run([{ url, dest: tmp, size: file.size || undefined, label: name }])
             lastErr = undefined
             break
           } catch (e) {
@@ -817,7 +845,14 @@ export function registerIpc(): void {
           }
         }
         if (lastErr) throw lastErr
-        return { file: dest, title: project.title, fileName: name }
+        const commit = await commitModFile(dir, tmp, name)
+        const finalName = commit.fileName ?? name
+        return {
+          file: path.join(dir, finalName),
+          title: project.title,
+          fileName: finalName,
+          replaced: commit.removed
+        }
       })
   )
 

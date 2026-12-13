@@ -78,6 +78,8 @@ export function ModsPage() {
   const [linkOpen, setLinkOpen] = useState(false)
   const [cfInput, setCfInput] = useState('')
   const [cfBusy, setCfBusy] = useState(false)
+  const [cnBusy, setCnBusy] = useState(false)
+  const [cnProgress, setCnProgress] = useState<{ done: number; total: number; name: string } | null>(null)
 
   const version = versions.find((v) => v.id === selected)
   const mcVersion = version?.mcVersion ?? version?.inheritedFrom ?? version?.id
@@ -113,6 +115,14 @@ export function ModsPage() {
   useEffect(() => {
     const off = window.rgl.mods.onProgress((p) => {
       if (p.versionId === selected) setModsProgress({ done: p.done, total: p.total })
+    })
+    return off
+  }, [selected])
+
+  // 中文核对进度
+  useEffect(() => {
+    const off = window.rgl.mods.onChineseProgress((p) => {
+      if (p.versionId === selected) setCnProgress({ done: p.done, total: p.total, name: p.name })
     })
     return off
   }, [selected])
@@ -211,20 +221,26 @@ export function ModsPage() {
           projectId: detail?.id
         })
         const extra = Math.max(0, r.installed.length - 1)
+        const bits: string[] = []
+        if (extra) bits.push(`前置 ${extra} 个`)
+        if (r.replaced?.length) bits.push(`替换旧版本 ${r.replaced.length} 个`)
+        if (r.skippedInstalled?.length) bits.push(`跳过已装前置 ${r.skippedInstalled.length} 个`)
+        const tail = bits.length ? `（${bits.join('，')}）` : ''
         if (r.missing.length) {
-          toast(`已安装 ${extra ? `主文件 + ${extra} 个前置` : f.fileName}，${r.missing.length} 个前置需手动处理`, 'error')
+          toast(`已安装 ${f.fileName}${tail}，${r.missing.length} 个前置需手动处理`, 'error')
         } else {
-          toast(extra ? `已安装 ${f.fileName} 与 ${extra} 个前置依赖` : `已安装 ${f.fileName}`, 'success')
+          toast(`已安装 ${f.fileName}${tail}`, 'success')
         }
       } else {
-        await window.rgl.mods.installCfFile({
+        const r = await window.rgl.mods.installCfFile({
           versionId: selected,
           fileId: Number(f.id),
           fileName: f.fileName,
           fileSize: f.size,
           title: detail?.title
         })
-        toast(`已安装 ${detail?.title ?? f.fileName}`, 'success')
+        const tail = r.replaced?.length ? `（替换旧版本 ${r.replaced.length} 个）` : ''
+        toast(`已安装 ${detail?.title ?? f.fileName}${tail}`, 'success')
       }
       setDetail(null)
       loadMods()
@@ -235,8 +251,7 @@ export function ModsPage() {
     }
   }
 
-  const installFromCurseLink = async (): Promise<void> => {
-    if (!selected || !cfInput.trim()) return
+  const installFromCurseLink = async (): Promise<void> => {    if (!selected || !cfInput.trim()) return
     setCfBusy(true)
     try {
       const r = await window.rgl.mods.installCurse({
@@ -256,6 +271,28 @@ export function ModsPage() {
     }
   }
 
+  // 中文核对：走 mcmod 查译名，已核对过的模组直接跳过
+  const checkChinese = async (): Promise<void> => {
+    if (!selected || cnBusy) return
+    setCnBusy(true)
+    setCnProgress(null)
+    try {
+      const r = await window.rgl.mods.checkChinese(selected)
+      if (r.checked === 0) {
+        toast(r.skipped ? `没有待核对的模组（${r.skipped} 个已核对过）` : '没有可核对的模组', 'success')
+      } else {
+        toast(`核对 ${r.checked} 个，查到中文名 ${r.found} 个`, r.found ? 'success' : 'info')
+      }
+      await loadMods()
+    } catch (e) {
+      toast(String(e instanceof Error ? e.message : e), 'error')
+    } finally {
+      setCnBusy(false)
+      setCnProgress(null)
+    }
+  }
+
+  const dupCount = mods.filter((m) => m.duplicate).length
   const canMore = results.length > 0 && results.length < total
 
   return (
@@ -294,12 +331,29 @@ export function ModsPage() {
 
       <div className="grid cols-2">
         <div className="card">
-          <div className="card-title">
-            已安装模组{' '}
-            <span className="hint">
-              {mods.length} 个
-              {loadingMods && modsProgress ? ` · 读取中 ${modsProgress.done}/${modsProgress.total}` : ''}
-            </span>
+          <div className="row" style={{ gap: 10, alignItems: 'center', marginBottom: 8 }}>
+            <div className="card-title" style={{ margin: 0 }}>
+              已安装模组{' '}
+              <span className="hint">
+                {mods.length} 个
+                {loadingMods && modsProgress ? ` · 读取中 ${modsProgress.done}/${modsProgress.total}` : ''}
+              </span>
+            </div>
+            <div style={{ flex: 1 }} />
+            {dupCount > 0 ? (
+              <span className="badge danger" title="同一个模组存在多个版本，已自动禁用多余的">
+                重复 {dupCount} 个 · 已禁用
+              </span>
+            ) : null}
+            <Btn
+              size="sm"
+              icon="search"
+              data-testid="mod-cn-check"
+              onClick={checkChinese}
+              disabled={cnBusy || loadingMods || mods.length === 0}
+            >
+              {cnBusy ? `核对中 ${cnProgress ? `${cnProgress.done}/${cnProgress.total}` : '…'}` : '中文核对'}
+            </Btn>
           </div>
           {mods.length === 0 ? (
             loadingMods ? (
@@ -312,7 +366,12 @@ export function ModsPage() {
           ) : (
             <div className="list virtual" style={{ maxHeight: 620, overflow: 'auto' }}>
               {mods.map((m) => (
-                <div key={m.fileName} className="list-item" data-focusable="true" style={{ opacity: m.enabled ? 1 : 0.55 }}>
+                <div
+                  key={m.fileName}
+                  className={`list-item${m.duplicate ? ' mod-dup' : ''}`}
+                  data-focusable="true"
+                  style={{ opacity: m.enabled ? 1 : 0.55 }}
+                >
                   {m.icon ? (
                     <img src={m.icon} className="thumb" alt="" />
                   ) : (
@@ -322,11 +381,26 @@ export function ModsPage() {
                   )}
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div className="title" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {m.name}
-                      {m.version ? <span className="badge" style={{ marginLeft: 8 }}>{m.version}</span> : null}
+                      {m.cnName ? <span className="mod-cn">[{m.cnName}]</span> : null}
+                      <span className={m.cnName ? 'mod-name' : undefined}>{m.name}</span>
+                      {m.version ? (
+                        <span className="badge" style={{ marginLeft: 8 }}>
+                          {m.version}
+                        </span>
+                      ) : null}
+                      {m.duplicate ? (
+                        <span className="badge danger" style={{ marginLeft: 8 }} title={`与 ${m.duplicateOf ?? '另一份'} 重复，已自动禁用`}>
+                          重复
+                        </span>
+                      ) : m.duplicates && m.duplicates > 1 ? (
+                        <span className="badge" style={{ marginLeft: 8 }} title="其它重复版本已自动禁用">
+                          {m.duplicates} 份
+                        </span>
+                      ) : null}
                     </div>
                     <div className="sub">
                       {formatBytes(m.size)} · {m.fileName}
+                      {m.duplicateOf ? ` · 与 ${m.duplicateOf} 重复` : ''}
                     </div>
                   </div>
                   <div
